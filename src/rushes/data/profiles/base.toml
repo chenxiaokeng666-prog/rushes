@@ -200,6 +200,30 @@ transition_s = 0.4
 
 [broll.inserts]
 
+[layout]
+enabled = false
+mode = "auto"
+share = 0.11
+share_band = 0.03
+min_s = 3.0
+max_s = 7.5
+target_gap_s = 30.0
+max_screen_s = 67.0
+min_screen_s = 6.0
+first_beat_s = 45.0
+hook_s = 10.0
+outro_share = 0.1
+close_beat = true
+busy = 0.02
+face_height = 0.28
+transition = "crossfade"
+transition_s = 0.25
+opinion = ["i think", "i believe", "i feel", "i would", "my take", "my opinion", "in my opinion", "in my case", "honestly", "to be honest", "personally", "i'd say", "i love", "i hate", "i prefer", "i recommend", "my favourite", "my favorite", "if you ask me", "the way i see it", "i'm convinced"]
+address = ["you", "your", "you're", "you'll", "you've"]
+demo = ["here", "click", "you can see", "as you can see", "over here", "right here", "this button", "this window", "this menu", "this tab", "this panel", "this field", "on the screen", "on screen", "type", "scroll", "select", "drag", "let's open", "open up", "hit enter", "press", "the cursor", "on the left", "on the right", "at the top", "at the bottom", "zoom in"]
+cta = ["subscribe", "thanks for watching", "thank you for watching", "let me know", "in the comments", "see you", "next video", "in the description", "hit the bell", "leave a comment"]
+visual = ["according to", "quote", "for example", "step one", "number one", "percent", "the chart", "the graph"]
+
 [moves]
 style = "subtle"
 max_per_min = 0.0

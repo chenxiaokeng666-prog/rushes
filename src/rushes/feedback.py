@@ -23,6 +23,9 @@ decision            reject                                               change
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``layout:``         ``layout`` ``{t, hide}`` (the beat stays on the      ``move`` ``{out0, out1}`` (output s): the
+                    screen)                                              veto plus a pin ``{t0, t1, layout: face}``
+                                                                         in take time (the beat moves there)
 ==================  ===================================================  ===============================================
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
@@ -49,6 +52,7 @@ SECTION["overlay"] = "overlays"
 SECTION["move"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["layout"] = "layout"
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
@@ -59,8 +63,9 @@ CHANGE_FIELDS = {
     "moves": (),
     "sound": (),
     "broll": (),
+    "layout": ("move",),
 }
-ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
+ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place", "move")
 CONFLICT = "changed since you reviewed it"
 
 
@@ -264,6 +269,24 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         items = [b for b in ed.get("broll") or [] if not (b.get("insert") == new["insert"] and ms(float(b["t"])) == ms(new["t"]))]
         ed["broll"] = sorted([*items, new], key=lambda b: (float(b["t"]), canon(b)))
         return [{"path": "broll", "op": "set", "value": new}], None
+    if sec == "layout":  # a veto in take time (the beat stays on the screen); a move = the veto plus a pin there
+        veto = {"t": round(float(e["src"]), 3), "hide": True}
+        items = [x for x in ed.get("layout") or [] if not ("t" in x and ms(float(x["t"])) == ms(veto["t"]))]
+        changes = [{"path": "layout", "op": "set", "value": veto}]
+        if act == "change":
+            pl = entry.get("move") or {}
+            try:
+                o0, o1 = float(pl["out0"]), float(pl["out1"])
+            except (KeyError, TypeError, ValueError):
+                return [], "move takes {out0, out1}: where the beat should be, in output seconds"
+            t0, t1 = _to_take(pack, o0), _to_take(pack, max(o0, o1 - 1e-3))
+            if t0 is None or t1 is None or t1 < t0:
+                return [], f"move {o0:g}-{o1:g} s is not inside the kept edit"
+            pin = {"t0": round(t0, 3), "t1": round(t1 + 1e-3, 3), "layout": "face"}
+            items = [x for x in items if not ("t0" in x and ms(float(x["t0"])) == ms(pin["t0"]))] + [pin]
+            changes.append({"path": "layout", "op": "set", "value": pin})
+        ed["layout"] = sorted([*items, veto], key=lambda x: (float(x.get("t", x.get("t0", 0.0))), canon(x)))
+        return changes, None
     # overlays: profile values of the owner stage (they apply to every overlay of that owner)
     owner = str(e.get("owner") or "")
     prof = ed.setdefault("profile", {})
@@ -273,10 +296,18 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
     return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": f"every {owner} overlay"} for k, v in vals.items()], None
 
 
+def _to_take(pack: dict, t: float) -> float | None:
+    """Output time ``t`` -> take time, through the pack's kept pieces (``cuts``), or None between them."""
+    for c in pack.get("cuts") or []:
+        if float(c["out0"]) - 1e-6 <= t < float(c["out1"]) + 1e-6:
+            return float(c["src0"]) + (t - float(c["out0"]))
+    return None
+
+
 def _near(pack: dict, t: float) -> list[str]:
     """Ids of the decisions on screen at output time ``t`` (for a note)."""
     out = []
-    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll"):
+    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll", "layout"):
         for e in pack.get(sec) or []:
             a, b = (e.get("t0"), e.get("t1")) if sec == "captions" else (e.get("out0"), e.get("out1"))
             if a is not None and b is not None and a <= t < b:
@@ -413,7 +444,7 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     system = (
         "You turn a reviewer's notes on a video edit into structured decisions. Use only decision ids from the list. "
         "action is approve, reject or change; change takes text (captions), title (chapters), params/hold/place "
-        "(graphics) or params (overlays). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
+        "(graphics), params (overlays) or move {out0, out1} (face beats, layout: ids). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
     schema = proposal_schema()

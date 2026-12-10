@@ -107,19 +107,26 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[f0, f1, id, fade_frames]`` of every B-roll span (work/broll.json): the A-roll is off screen inside the fades."""
+    """``[f0, f1, id, fade_frames]`` of every B-roll span (work/broll.json) and face beat (work/layout.json): the base
+    picture is off screen inside their fades (a face beat's crossfade or morph)."""
     from .broll import load_spans  # noqa: PLC0415
+    from .layout import face_spans  # noqa: PLC0415
 
     edl = _read(ctx, "edl") or {}
     fps = output_fps(edl, _read(ctx, "ingest"))
-    return [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
+    out = [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
+    for b in face_spans(ctx):
+        edge = max([round(float(x) * fps) for x in b.get("fade") or [0.0]] + [int(x) for x in b.get("transition_frames") or [0]])
+        out.append([int(b["f0"]), int(b["f1"]), str(b["id"]), edge])
+    return sorted(out)
 
 
 def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     from .broll import broll_input  # noqa: PLC0415
+    from .layout import layout_input  # noqa: PLC0415
 
-    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx) + broll_input(ctx)
+    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx) + broll_input(ctx) + layout_input(ctx)
 
 
 @stage(

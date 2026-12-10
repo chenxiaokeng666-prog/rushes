@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.layout/1",
+  "title": "Presenter appearances (work/layout.json)",
+  "description": "Which layout is on screen when: face (the camera full frame) or screen (the screen with the camera card). timeline covers the runtime back to back (empty when the stage is off or the take has no camera); appearances are the face beats, each a layout: decision with its reason. moves, captions, bokeh and camoverlay follow the timeline.",
+  "type": "object",
+  "required": [
+    "schema",
+    "timeline",
+    "appearances"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.layout/1"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mode": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fps": {
+      "type": "number"
+    },
+    "runtime": {
+      "type": "number"
+    },
+    "target_share": {
+      "type": "number"
+    },
+    "share": {
+      "type": "number"
+    },
+    "lam": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "cfg": {
+      "type": "object"
+    },
+    "transition": {
+      "enum": [
+        "crossfade",
+        "morph"
+      ]
+    },
+    "transition_s": {
+      "type": "number"
+    },
+    "crop": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      }
+    },
+    "rush": {
+      "type": "string"
+    },
+    "timeline": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "layout",
+          "f0",
+          "f1",
+          "out0",
+          "out1"
+        ],
+        "properties": {
+          "layout": {
+            "enum": [
+              "face",
+              "screen"
+            ]
+          },
+          "f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f1": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "appearances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "f0",
+          "f1",
+          "out0",
+          "out1",
+          "src",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^layout:"
+          },
+          "key": {
+            "type": "array"
+          },
+          "f0": {
+            "type": "integer"
+          },
+          "f1": {
+            "type": "integer"
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          },
+          "src": {
+            "type": "number",
+            "description": "take time of the beat's first word (its anchor)"
+          },
+          "src1": {
+            "type": "number"
+          },
+          "sids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "text": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "cues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "clip": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": "string"
+          },
+          "fade": {
+            "type": "array"
+          },
+          "transition": {
+            "enum": [
+              "crossfade",
+              "camoverlay"
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "dropped": {
+      "type": "array"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "what",
+          "ids"
+        ],
+        "properties": {
+          "what": {
+            "type": "string"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "units": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

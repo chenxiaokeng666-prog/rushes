@@ -12,8 +12,9 @@ Pure functions the ``camoverlay`` stage strings together; no profile or run fold
   least ``min_dwell`` seconds after it was last placed, and it ducks out for a group where both corners are busier than
   ``hide_busy``.
 - **Spans**: consecutive groups on one corner in one style are one overlay clip; each span pops in and out over
-  ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge). The
-  full-frame face morph needs face pieces in the edit, which arrive with multicam.
+  ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge), except
+  next to a presenter appearance (the layout stage), where the card grows into the full frame instead
+  (``render_morph``) and shrinks back out of it.
 - **Styles**: ``rounded`` (analytic anti-aliased rounded rectangle, a faint inset ring, two-layer soft shadow),
   ``circle`` (same, as a circle) and ``cutout`` (the matte stage's alpha; no ring). The camera picture is only cropped
   and scaled, never generated or altered (ADR 0010).
@@ -210,6 +211,23 @@ def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dic
     for sp in out:
         sp["enter"] = sp["exit"] = True
     return out
+
+
+def subtract(span: tuple[int, int], holes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Frame range ``span`` ``[a, z)`` without the ``holes`` (face beats): the parts left, in order."""
+    out = [tuple(span)]
+    for h0, h1 in sorted(holes):
+        nxt = []
+        for a, z in out:
+            if h1 <= a or z <= h0:
+                nxt.append((a, z))
+                continue
+            if a < h0:
+                nxt.append((a, h0))
+            if h1 < z:
+                nxt.append((h1, z))
+        out = nxt
+    return [(int(a), int(z)) for a, z in out if z > a]
 
 
 def _ease(x: float) -> float:
@@ -543,3 +561,101 @@ def score_region(x: int, y: int, w: int, h: int, W: int, H: int) -> tuple[float,
     x0, y0 = max(0.0, x - p), max(0.0, y - p)
     x1, y1 = min(float(W), x + w + p), min(float(H), y + h + p)
     return x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H
+
+
+# ------------------------------------------------------------------------------------------------- the face morph
+def _lerp(a: Sequence[float], b: Sequence[float], e: float) -> list[float]:
+    return [float(x) + (float(y) - float(x)) * e for x, y in zip(a, b)]
+
+
+def morph_frame(cam: np.ndarray, e: float, full_crop: Sequence[int], size: tuple[int, int], card: dict | None) -> np.ndarray:
+    """One RGBA frame (straight alpha, the full ``size``) of the card -> full-frame morph at progress ``e`` (0 = the
+    card, 1 = the full-frame face). ``cam`` is the whole camera picture (RGB); ``full_crop`` the full-frame face's
+    camera crop; ``card`` ``{style, crop, rect}`` (camera px and output px) or None: then the full-frame face simply
+    fades in (alpha ``e``). The card's corner radius, ring and shadow fade out as it grows."""
+    W, H = size
+    out = np.zeros((H, W, 4), np.uint8)
+    if card is None or card.get("style") == "cutout":
+        x, y, w, h = (int(v) for v in full_crop)
+        img = _resize(cam[y : y + h, x : x + w].astype(np.float32), (W, H))
+        out[..., :3] = np.clip(img + 0.5, 0, 255).astype(np.uint8)
+        out[..., 3] = int(round(255 * min(1.0, max(0.0, e))))
+        return out
+    ch_, cw_ = cam.shape[:2]
+    cx, cy, cw, chh = _lerp(card["crop"], full_crop, e)
+    x0, y0 = max(0, int(round(cx))), max(0, int(round(cy)))
+    x1, y1 = min(cw_, int(round(cx + cw))), min(ch_, int(round(cy + chh)))
+    dx, dy, dw, dh = _lerp(card["rect"], (0, 0, W, H), e)
+    dwi, dhi = max(2, int(round(dw))), max(2, int(round(dh)))
+    img = _resize(cam[y0:y1, x0:x1].astype(np.float32), (dwi, dhi))
+    r0 = _radius(card["style"], int(card["rect"][2]), int(card["rect"][3]))
+    a = _rrect(dwi, dhi, r0 * (1 - e))
+    ring = ring_alpha("rounded", dwi, dhi, W)
+    if ring is not None:
+        ring = ring * (1 - e)
+        img = img * (1 - ring[..., None]) + 255 * ring[..., None]
+    xi, yi = int(round(dx)), int(round(dy))
+    A = np.zeros((H, W), np.float32)
+    col = np.zeros((H, W, 3), np.float32)
+    X0, Y0, X1, Y1 = max(0, xi), max(0, yi), min(W, xi + dwi), min(H, yi + dhi)
+    A[Y0:Y1, X0:X1] = a[Y0 - yi : Y1 - yi, X0 - xi : X1 - xi]
+    col[Y0:Y1, X0:X1] = img[Y0 - yi : Y1 - yi, X0 - xi : X1 - xi]
+    if card.get("shadow", True) and e < 0.98:
+        sh = _shadow(A, W) * (1 - e)
+        Ao = A + sh * (1 - A)
+    else:
+        Ao = A
+    col = col * (A / np.maximum(Ao, 1e-4))[..., None]
+    out[..., :3] = np.clip(col + 0.5, 0, 255).astype(np.uint8)
+    out[..., 3] = np.clip(Ao * 255 + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
+def morph_progress(k: int, n: int, direction: str) -> float:
+    """Eased progress of frame ``k`` of an ``n``-frame morph: rising for ``in`` (the card grows), falling for ``out``;
+    never exactly 0 or 1, so the frames next to it (the card, the full-frame clip) are not repeated."""
+    x = (k + 1) / (n + 1)
+    return _ease(x if direction == "in" else 1 - x)
+
+
+def render_morph(run: dict, dst: Path) -> None:
+    """Write one card <-> full-frame morph as an alpha clip (ProRes 4444, the full frame, exactly ``run["frames"]``).
+
+    ``run``: ``size`` [W, H]; ``fps``; ``frames``; ``direction`` (``in``: card -> face, ``out``: face -> card);
+    ``sources`` (camera ``{path, f0, frames, matrix?, range?}`` in output order); ``cam_size`` [w, h];
+    ``full_crop`` [x, y, w, h] (camera px); ``card`` ``{style, crop, rect, shadow}`` or None (a fade)."""
+    from ..media import count_frames, fps_rational  # noqa: PLC0415
+
+    W, H = (int(v) for v in run["size"])
+    fps, n = float(run["fps"]), int(run["frames"])
+    sw, sh = (int(v) for v in run["cam_size"])
+    r = fps_rational(fps)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}"]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
+    cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"]
+    cmd += ["-alpha_bits", "16", "-vendor", "apl0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    cmd += ["-color_range", "tv", "-an", str(tmp)]
+    enc = Pipe(cmd, stdin=True)
+    assert enc.stdin is not None
+    k = 0
+    try:
+        for src in run["sources"]:
+            for cam in _decode(src, (0, 0, sw, sh), (sw, sh), fps, "rgb24"):
+                e = morph_progress(k, n, run["direction"])
+                enc.stdin.write(morph_frame(cam, e, run["full_crop"], (W, H), run.get("card")).tobytes())
+                k += 1
+    except BaseException:
+        enc.abort()
+        tmp.unlink(missing_ok=True)
+        raise
+    code, err = enc.finish()
+    if code != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"face morph encode failed: {err[-500:]}")
+    got = count_frames(tmp)
+    if got != n:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"face morph clip has {got} frames, it needs {n}")
+    tmp.replace(dst)

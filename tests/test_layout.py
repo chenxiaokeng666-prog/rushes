@@ -1,0 +1,209 @@
+"""Presenter appearances: the pure planner (rushes.layout)."""
+
+from __future__ import annotations
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rushes import layout as L
+from rushes.timeline import frame_pieces
+
+FPS = 30.0
+
+
+def take(sents: list[tuple[str, float]], pause: float = 0.4):
+    """words.json, sentences.json, one piece over all of it and the runtime for (text, seconds) sentences."""
+    words, sentences, t = [], [], 0.0
+    for sid, (text, dur) in enumerate(sents):
+        toks = text.split()
+        step = dur / len(toks)
+        w0 = len(words)
+        for k, tok in enumerate(toks):
+            words.append({"i": len(words), "w": tok, "t0": round(t + k * step, 3), "t1": round(t + (k + 1) * step - 0.02, 3)})
+        sentences.append({"id": sid, "w0": w0, "w1": len(words) - 1, "t0": t, "t1": t + dur, "text": text})
+        t += dur + pause
+    pieces = frame_pieces([(0.0, t)], FPS)
+    return words, sentences, pieces, pieces[-1].out1
+
+
+def filler(n: int, dur: float = 5.0) -> list[tuple[str, float]]:
+    names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"]
+    return [(f"the {names[k % 10]} setting changes the output value.", dur) for k in range(n)]
+
+
+OPEN = {"first_beat_s": 0, "share": 0.33, "max_s": 25.0}  # a creator profile: the face opens, a third of the runtime
+
+
+def run(sents, cfg=None, **kw):
+    words, sentences, pieces, runtime = take(sents)
+    return L.solve(words, sentences, pieces, kw.pop("chapters", []), runtime, FPS, {**OPEN, **(cfg or {})}, **kw), runtime
+
+
+def test_switches_only_at_sentence_boundaries_and_cover_runtime():
+    res, runtime = run([("Welcome to the show today.", 4.0), *filler(30)])
+    bounds = {u.f0 for u in res.units} | {res.units[-1].f1}
+    tl = res.timeline
+    assert tl[0]["f0"] == 0 and tl[-1]["f1"] == round(runtime * FPS)
+    for a, b in zip(tl, tl[1:]):
+        assert a["f1"] == b["f0"] and a["layout"] != b["layout"]
+        assert a["f1"] in bounds
+    for a in res.appearances:  # a complete thought: never inside a sentence
+        for u in res.units:
+            assert not (u.f0 < a["f0"] < u.f1) and not (u.f0 < a["f1"] < u.f1)
+
+
+def test_hook_gets_the_face_with_its_reason():
+    res, _ = run([("Welcome to the show today.", 4.0), *filler(30)])
+    first = res.appearances[0]
+    assert first["f0"] == 0
+    assert first["reason"] == "face for the hook"
+    assert first["id"].startswith("layout:")
+
+
+def test_opinion_gets_the_face_and_demo_stays_on_screen():
+    sents = [*filler(8), ("Honestly I think this is the best way to work.", 5.0), *filler(8)]
+    sents += [("Now click here and you can see the panel.", 5.0), *filler(8)]
+    res, _ = run(sents, {"hook_s": 0, "outro_share": 0, "close_beat": False, "share": 0.2})
+    opin = next(u for u in res.units if u.sid == 8)
+    demo = next(u for u in res.units if u.sid == 17)
+    face = [(a["f0"], a["f1"]) for a in res.appearances]
+    assert any(a <= opin.f0 and opin.f1 <= b for a, b in face)
+    assert not any(a < demo.f1 and demo.f0 < b for a, b in face)
+    a = next(a for a in res.appearances if 8 in a["sids"])
+    assert a["reason"].startswith("face for an opinion: 'Honestly")
+
+
+def test_share_lands_near_target():
+    for share in (0.11, 0.2, 0.33):
+        res, _ = run(filler(60), {"share": share, "max_screen_s": 300})
+        assert abs(res.share - share) < 0.05, (share, res.share)
+
+
+def test_reference_defaults_no_face_in_the_hook_and_a_close_beat():
+    sents = [("Welcome to the show today.", 4.0), *filler(70, 5.0), ("That is the whole story.", 4.0)]
+    words, sentences, pieces, runtime = take(sents)
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {})
+    assert res.appearances and res.appearances[0]["out0"] >= 45.0 - 1e-6
+    assert any(a["out1"] > runtime * 0.9 for a in res.appearances)
+    for a in res.appearances:
+        assert 3.0 - 1e-6 <= a["out1"] - a["out0"] <= 7.5 + 1e-6
+    tl = res.timeline
+    gaps = [(s["f1"] - s["f0"]) / FPS for s in tl[1:-1] if s["layout"] == "screen"]
+    assert max(gaps) <= 67.0 + 1e-6 and min(gaps) >= 6.0 - 1e-6
+    assert abs(res.share - 0.11) <= 0.03 + 1e-6, res.share
+
+
+def test_numbers_and_quotes_stay_on_screen():
+    sents = [*filler(10), ("It grew by 42 percent in 2020.", 5.0), *filler(10)]
+    res, _ = run(sents, {"share": 0.1, "hook_s": 0})
+    u = next(u for u in res.units if u.sid == 10)
+    assert any(c["cue"] == "visual" for c in u.cues) and u.value < 0
+
+
+def test_min_and_max_appearance_lengths():
+    res, _ = run(filler(60, 2.0), {"min_s": 6.0, "max_s": 12.0})
+    assert res.appearances
+    for a in res.appearances:
+        d = (a["f1"] - a["f0"]) / FPS
+        assert 6.0 - 0.1 <= d <= 12.0 + 0.1
+
+
+def test_long_screen_stretch_is_broken():
+    sents = [("Now click here and type the value.", 5.0)] * 40  # demo everywhere: the face only to break stretches
+    res, _ = run(sents, {"share": 0.0, "max_screen_s": 60, "hook_s": 0, "outro_share": 0, "close_beat": False})
+    longest = max(s["f1"] - s["f0"] for s in res.timeline if s["layout"] == "screen") / FPS
+    assert longest <= 60 + 6
+    assert any(a["reason"].startswith("face after") for a in res.appearances)
+
+
+def test_blocked_units_never_face():
+    res, runtime = run(filler(30), {"mode": "face"}, blocked=[(20.0, 40.0, "under a B-roll span")])
+    for a in res.appearances:
+        assert a["out1"] <= 20.0 + 1e-6 or a["out0"] >= 40.0 - 1e-6
+    assert any(d.get("dropped") == "under a B-roll span" for d in res.dropped)
+
+
+def test_modes_screen_and_face():
+    res, runtime = run(filler(10), {"mode": "screen"})
+    assert res.appearances == [] and res.timeline == [
+        {"layout": "screen", "f0": 0, "f1": round(runtime * FPS), "out0": 0.0, "out1": round(round(runtime * FPS) / FPS, 6)}
+    ]
+    res, _ = run(filler(10), {"mode": "face"})
+    assert res.share == 1.0 and len(res.appearances) == 1
+
+
+def test_veto_removes_one_appearance_and_keeps_the_other_ids():
+    sents = [("Welcome to the show today.", 4.0), *filler(30)]
+    res, _ = run(sents)
+    assert len(res.appearances) >= 2
+    gone = res.appearances[1]
+    res2, _ = run(sents, vetoes=[{"t": gone["src"], "hide": True}])
+    ids = [a["id"] for a in res.appearances]
+    ids2 = [a["id"] for a in res2.appearances]
+    assert ids2 == [i for i in ids if i != gone["id"]]
+    assert any(d.get("id") == gone["id"] for d in res2.dropped)
+
+
+def test_pin_forces_face_and_screen_pin_forbids():
+    sents = filler(30)
+    words, sentences, pieces, runtime = take(sents)
+    t = sentences[12]["t0"]
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {**OPEN, "share": 0.1}, pins=[{"t0": t, "t1": t + 1, "layout": "face"}]
+    )
+    assert any(12 in a["sids"] for a in res.appearances)
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {**OPEN, "share": 0.9}, pins=[{"t0": t, "t1": t + 1, "layout": "screen"}]
+    )
+    assert not any(12 in a["sids"] for a in res.appearances)
+
+
+def test_section_cue_and_salience():
+    sents = filler(30)
+    words, sentences, pieces, runtime = take(sents)
+    ch = [{"t": 0.0, "title": "Intro"}, {"t": sentences[15]["t0"] - 0.2, "title": "Setup"}]
+    quiet = {**OPEN, "hook_s": 0, "outro_share": 0, "close_beat": False}
+    res = L.solve(words, sentences, pieces, ch, runtime, FPS, {**quiet, "share": 0.15})
+    assert any("'Setup'" in a["reason"] and ({14, 15} & set(a["sids"])) for a in res.appearances)
+    sal = {22: {"score": 1.0, "reason": "punchline"}}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**quiet, "share": 0.1}, salience=sal)
+    assert any(22 in a["sids"] for a in res.appearances)
+
+
+def test_cue_lists_are_overridable():
+    sents = [*filler(10), ("Ich denke das ist der beste Weg.", 5.0), *filler(10)]
+    cfg = {"share": 0.1, "hook_s": 0, "outro_share": 0, "close_beat": False, "opinion": ["ich denke"]}
+    res, _ = run(sents, cfg)
+    assert any(a["reason"].startswith("face for an opinion: 'Ich denke") for a in res.appearances)
+
+
+def test_busy_screen_with_demo_speech_stays_on_screen():
+    sents = filler(30)
+    act = [(s, 0.2) for s in range(60, 90)]  # screen moving in take seconds 60-90
+    res, _ = run([*sents[:12], ("Look at this part now.", 5.0), *sents[12:]], {"share": 0.5}, activity=act)
+    busy = [u for u in res.units if any(c["cue"] == "busy" for c in u.cues)]
+    assert busy
+
+
+def test_deterministic():
+    sents = [("Welcome to the show today.", 4.0), *filler(40)]
+    a, _ = run(sents)
+    b, _ = run(sents)
+    assert a.timeline == b.timeline and [x["id"] for x in a.appearances] == [x["id"] for x in b.appearances]
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=0.8, max_value=9.0), min_size=3, max_size=40),
+    share=st.floats(min_value=0.0, max_value=0.8),
+)
+def test_invariants(durs, share):
+    sents = [("a word goes there now.", d) for d in durs]
+    words, sentences, pieces, runtime = take(sents)
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {"share": share, "min_s": 3, "max_s": 25, "first_beat_s": 0})
+    total = round(runtime * FPS)
+    assert res.timeline[0]["f0"] == 0 and res.timeline[-1]["f1"] == total
+    for a, b in zip(res.timeline, res.timeline[1:]):
+        assert a["f1"] == b["f0"]
+    for a in res.appearances:
+        assert 3 - 1e-6 <= (a["f1"] - a["f0"]) / FPS <= 25 + 1e-6

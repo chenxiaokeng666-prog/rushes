@@ -355,7 +355,8 @@ def plan(
     for m in moves:
         under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
         if under is not None:
-            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
+            what = "a face beat" if under.startswith("layout:") else "a B-roll span"
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under {what} ({under})"))
             continue
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
@@ -371,7 +372,7 @@ def plan(
     for p in pieces:  # a jump cut the B-roll hides (both its frames opaque) is never seen; a kept punch-in covers its own
         hid = hidden_cut(opaque, int(p["f0"]))
         if hid is not None and int(p["f0"]) not in starts:
-            _exempt(out, p, f"hidden under a B-roll span ({hid})", lo_p)
+            _exempt(out, p, f"hidden under {'a face beat' if hid.startswith('layout:') else 'a B-roll span'} ({hid})", lo_p)
     for m in moves:
         m.pop("_ord", None)
         crit = (

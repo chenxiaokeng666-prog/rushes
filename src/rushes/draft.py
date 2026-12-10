@@ -51,6 +51,7 @@ SHARED_STAGES = ["ingest", "analyze", "transcribe", "retakes", "plan", "cut", "s
 SUBTREE_STAGES = [
     "picture",
     "broll",
+    "layout",
     "moves",
     "camoverlay",
     "captions",
@@ -328,7 +329,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
             t = time.perf_counter()
             ctx.failed = "draft:seed"
             seed(sctx, dctx)
-            if not _run(dctx, None, None, force, ["picture", "broll", "moves", "camoverlay"]):
+            if not _run(dctx, None, None, force, ["picture", "broll", "layout", "moves", "camoverlay"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             full_size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
             ctx.failed = "draft:graphics"  # a failure below is reported under this name (the envelope's stage)

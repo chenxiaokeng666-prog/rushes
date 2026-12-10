@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render (the master)
+  4 picture  picture -> broll -> layout -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -47,6 +47,7 @@ STAGE_NAMES = [
     "scan",
     "picture",
     "broll",
+    "layout",
     "audio",
     "matte",
     "skin",
@@ -72,6 +73,7 @@ LAYERS = {
     "scan": "safety",
     "picture": "picture",
     "broll": "picture",
+    "layout": "picture",
     "audio": "picture",
     "matte": "picture",
     "skin": "picture",
@@ -97,6 +99,7 @@ MODULES = {
     "scan": "scan",
     "picture": "picture",
     "broll": "broll",
+    "layout": "layout",
     "audio": "audio",
     "matte": "matte",
     "skin": "skin",
@@ -152,8 +155,9 @@ MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 TAKE_EDITS = "<take>/edits.json"
 # edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
 # a camera-move veto (``moves``, the moves stage's work/edits_moves.json) or a B-roll veto (``broll``, the broll
-# stage's work/edits_broll.json) re-runs no stage that reads the rest
-EDITS_KEY_EXCLUDED = ("moves", "broll")
+# stage's work/edits_broll.json) or a layout veto or pin (``layout``, work/edits_layout.json) re-runs no stage that
+# reads the rest
+EDITS_KEY_EXCLUDED = ("moves", "broll", "layout")
 
 
 class StageFailed(RushesError):
