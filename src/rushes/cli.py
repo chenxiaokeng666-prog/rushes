@@ -293,15 +293,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
         "models (onnxruntime)": ", ".join(ort_providers(accel, caps)),
     }
+    from .engines.remote import doctor_probe  # noqa: PLC0415
+
     stages: dict = {}
     plan_warnings: list[str] = []
     prof = None
     try:
         prof = load(args.profile or "talking-head", None, None, [f"hardware.accel={accel}"] if args.accel else None)
-        stages = stage_plan(prof, caps)
-        plan_warnings = [w for v in stages.values() for w in v["warnings"]]
     except ProfileError as e:
         plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
+    remote = doctor_probe(remote=(prof.get("hardware.remote", "auto") if prof else "auto") or "auto", wake=args.wake_remote)
+    if remote.state not in ("none", "ok"):
+        plan_warnings.append(f"remote worker not used ({remote.state}: {remote.reason}); model stages run on this machine")
+    if prof is not None:
+        try:
+            stages = stage_plan(prof, caps, remote=remote)
+            plan_warnings += [w for v in stages.values() for w in v["warnings"]]
+        except ProfileError as e:
+            plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
     core_missing = _missing_core_models()
     core_warn = [f"core models missing ({', '.join(core_missing)}): {CORE_CMD}"] if core_missing else []
     mem_gb, mem_from = memory_source()
@@ -316,6 +325,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "memory_limit": {"gb": round(mem_gb, 1), "source": mem_from},
         "core_models": {"missing": core_missing, "fix": CORE_CMD},
         "hyperframes": _hyperframes_status(),
+        "remote": remote.as_dict(),
     }
     if args.json:
         if not caps["tools"]["ffmpeg"]:
@@ -361,12 +371,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of usable RAM: "
         f"{mem_gb:.1f} GB from {mem_from})"
     )
+    L.append(_remote_line(remote))
     L.append("per-stage plan:")
     L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():
-        L.append(
-            f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}" + (f", {e['workers']} workers" if e.get("workers") else "")
-        )
+        rem = e.get("remote")
+        where = f" (worker {rem['worker']}" + (f", {rem['machine']})" if rem["machine"] else ")") if rem else ""
+        workers = f", {e['workers']} workers" if e.get("workers") and not rem else ""
+        L.append(f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}{where}{workers}")
+        if e.get("estimate"):
+            L.append(f"    speed: {e['estimate']['text']}")
         if e.get("why"):
             L.append(f"    {', '.join(f'{k} = {v}' for k, v in e.get('params', {}).items())} ({e['why']})")
         L.extend(f"    warning: {w}" for w in e["warnings"])
@@ -420,6 +434,21 @@ def cmd_deps(args: argparse.Namespace) -> int:
         _out(args, {"dir": str(dest)}, f"wrote {dest}")
         return 0
     raise RushesError("usage", f"unknown deps action {args.action}")
+
+
+def _remote_line(remote) -> str:  # noqa: ANN001
+    """Doctor's line about the configured remote worker (never the token or URL credentials)."""
+    if remote.state == "none":
+        return "remote worker: none configured (RUSHES_REMOTE_URL; see docs/remote-workers.md)"
+    if remote.state == "ok":
+        mem = [f"{v:g} GB" for v in remote.device_memory_gb.values() if isinstance(v, (int, float))]
+        gpu = ", ".join([remote.machine or "GPU name not reported", *mem[:1]])
+        offers = "; ".join(
+            f"{eid} on {'/'.join(b for b in (i.get('backends') or []) if b != 'cpu') or 'cpu only'}"
+            for eid, i in sorted(remote.engines.items())
+        )
+        return f"remote worker: {remote.worker}: ok ({gpu}); offers {offers or 'no engines'}"
+    return f"remote worker: {remote.worker}: {remote.state} ({remote.reason}); model stages run on this machine (plan below)"
 
 
 def _hyperframes_status() -> dict:
@@ -932,6 +961,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],
     )
     p.add_argument("--profile", help="profile whose stage plan to show (default talking-head)")
+    p.add_argument(
+        "--wake-remote",
+        action="store_true",
+        help="wake the remote worker's machine (RUSHES_REMOTE_WAKE) and wait the full probe timeout; "
+        "by default doctor asks the worker once with a short timeout",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_doctor)
 

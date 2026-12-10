@@ -1,0 +1,190 @@
+"""`rushes doctor` with a configured remote worker: one short probe, the worker's backend in the per-stage plan, plain
+reasons when it is not used, never the token or URL credentials (clean-install finding 31)."""
+
+from __future__ import annotations
+
+import json
+import threading
+
+import pytest
+
+from rushes import hardware
+from rushes.cli import main
+from rushes.engines import remote as rm
+from rushes.worker import Worker, make_server
+
+from .test_hardware import CPU_ONLY, matte_port  # noqa: F401 - the fixture
+
+TOKEN = "doctor-token-0123456789"
+GPU = "NVIDIA GeForce RTX 5080"
+
+
+class Running:
+    def __init__(self, worker: Worker):
+        self.worker = worker
+        self.server = make_server(worker, "127.0.0.1", 0)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.health_calls = 0
+        real = worker.health
+
+        def counted() -> dict:
+            self.health_calls += 1
+            return real()
+
+        worker.health = counted  # type: ignore[method-assign]
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def worker_factory(tmp_path):
+    running: list[Running] = []
+
+    def make(**kw) -> Running:
+        kw.setdefault("token", TOKEN)
+        kw.setdefault("root", tmp_path / f"worker{len(running)}")
+        kw.setdefault("engines", ["matte/birefnet"])
+        kw.setdefault("device_memory", lambda b: 15.9)
+        w = Worker(**kw)
+        w._machine = GPU  # noqa: SLF001 - what nvidia-smi would name
+        r = Running(w)
+        running.append(r)
+        return r
+
+    yield make
+    for r in running:
+        r.stop()
+
+
+@pytest.fixture
+def cpu_box(monkeypatch):
+    caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, ffmpeg={"present": False}, node="", device_hints=[])
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    for k in ("RUSHES_REMOTE_URL", "RUSHES_REMOTE_TOKEN", "RUSHES_REMOTE_TOKEN_FILE", "RUSHES_REMOTE_WAKE"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _doctor_json(capsys, *extra: str) -> dict:
+    main(["doctor", "--json", *extra])
+    out = capsys.readouterr().out
+    assert TOKEN not in out
+    return json.loads(out)
+
+
+def _doctor_text(capsys, *extra: str) -> str:
+    main(["doctor", *extra])
+    out = capsys.readouterr().out
+    assert TOKEN not in out
+    return out
+
+
+def test_doctor_plans_matte_on_a_healthy_worker(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811
+    w = worker_factory()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url + "/")
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    env = _doctor_json(capsys)
+    assert w.health_calls == 1  # probed once, whatever the number of families
+    r = env["data"]["remote"]
+    assert (r["state"], r["machine"], r["worker"]) == ("ok", GPU, w.url)
+    assert r["device_memory_gb"] == {"cuda": 15.9}
+    assert r["engines"]["matte/birefnet"]["backends"] == ["cuda", "cpu"]
+    m = env["data"]["stage_plan"]["matte"]
+    assert (m["engine"], m["backend"]) == ("matte/birefnet", "remote:cuda")
+    assert m["remote"] == {"worker": w.url, "machine": GPU, "device_memory_gb": 15.9}
+    assert m["estimate"]["class"] == "dgpu" and m["estimate"]["rtf"] == pytest.approx(1.5)
+    assert not any("on CPU" in x for x in m["warnings"])  # no CPU scare when the worker runs it
+    assert not any("matte/birefnet on CPU" in x for x in env["warnings"])
+
+    text = _doctor_text(capsys)
+    assert f"remote worker: {w.url}: ok ({GPU}" in text
+    assert f"matte: matte/birefnet on remote:cuda (worker {w.url}, {GPU})" in text
+    assert "about 1.5x real time" in text
+    assert "about 200x real time" not in text
+
+
+def test_doctor_worker_refusing_the_token_shows_the_local_plan(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811
+    w = worker_factory()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", "not-the-token-0123456789")
+    env = _doctor_json(capsys)
+    r = env["data"]["remote"]
+    assert r["state"] == "refused" and "token" in r["reason"]
+    m = env["data"]["stage_plan"]["matte"]
+    assert m["backend"] == "cpu" and "remote" not in m
+    assert any("remote worker not used" in x and "token" in x for x in env["warnings"])
+    text = _doctor_text(capsys)
+    assert "remote worker: " in text and "refused the token" in text
+    assert "matte: matte/birefnet on cpu" in text
+
+
+def test_doctor_busy_worker_says_why_and_plans_locally(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811
+    w = worker_factory(busy_check=lambda: "the owner is playing a game")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    env = _doctor_json(capsys)
+    r = env["data"]["remote"]
+    assert r["state"] == "busy" and "playing a game" in r["reason"]
+    assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
+    text = _doctor_text(capsys)
+    assert "busy (the owner is playing a game)" in text
+
+
+def test_doctor_unreachable_worker_never_prints_credentials_and_never_wakes(matte_port, cpu_box, tmp_path, monkeypatch, capsys):  # noqa: F811
+    woke = tmp_path / "woke"
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://alice:s3cret-pass@127.0.0.1:9/rushes?key=k3y#frag")
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"touch {woke}")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE_TIMEOUT", "0.3")
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "200")
+    main(["doctor", "--json"])
+    out = capsys.readouterr().out
+    env = json.loads(out)
+    r = env["data"]["remote"]
+    assert r["state"] == "unreachable" and r["worker"] == "http://127.0.0.1:9/rushes"
+    assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
+    text = _doctor_text(capsys)
+    for secret in ("alice", "s3cret-pass", "k3y", TOKEN):
+        assert secret not in out and secret not in text
+    assert "unreachable" in text
+    assert not woke.exists()  # no wake hook unless asked for
+    main(["doctor", "--json", "--wake-remote"])
+    capsys.readouterr()
+    assert woke.exists()
+
+
+def test_doctor_probe_uses_a_short_timeout_and_no_wake_hook(monkeypatch):
+    env = {"RUSHES_REMOTE_URL": "http://127.0.0.1:9", "RUSHES_REMOTE_PROBE_TIMEOUT": "200", "RUSHES_REMOTE_WAKE": "true"}
+    seen = {}
+
+    def fake_health(self, max_age=float("inf"), *, wait_s=0):  # noqa: ANN001, ANN202
+        seen["timeout"], seen["wake"] = self.cfg.probe_timeout, self.wake
+        raise rm.EngineError("unavailable", "down")
+
+    monkeypatch.setattr(rm.Client, "health", fake_health)
+    st = rm.doctor_probe(env)
+    assert st.state == "unreachable" and seen == {"timeout": rm.DOCTOR_PROBE_S, "wake": None}
+    st = rm.doctor_probe(env, wake=True)
+    assert seen["timeout"] == 200.0 and seen["wake"] is not None
+
+
+def test_doctor_probe_states_without_a_worker():
+    assert rm.doctor_probe({}).state == "none"
+    assert rm.doctor_probe({"RUSHES_REMOTE_URL": "http://127.0.0.1:9"}, remote="off").state == "off"
+    bad = rm.doctor_probe({"RUSHES_REMOTE_URL": "ftp://bob:pw@host/x"})
+    assert bad.state == "invalid" and "pw" not in bad.reason and "bob" not in bad.reason
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("http://u:p@gpu.lan:8779/rushes/?t=1#x", "http://gpu.lan:8779/rushes"),
+        ("https://[::1]:8443", "https://[::1]:8443"),
+        ("http://gpu.lan", "http://gpu.lan"),
+    ],
+)
+def test_display_url_drops_credentials_query_and_fragment(url, shown):
+    assert rm.display_url(url) == shown
