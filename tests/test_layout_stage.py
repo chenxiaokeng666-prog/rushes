@@ -190,6 +190,59 @@ def test_camoverlay_skips_a_morph_wholly_inside_an_intro_gap(ctx_factory, tmp_pa
     assert got == [] and not list(ctx.w("camoverlay").glob("morph-*"))
 
 
+def _morph_across_intro_gap(ctx, gap_frames, a, z, direction):  # noqa: ANN001
+    from rushes.stages.camoverlay import _morphs
+    from rushes.timeline import Piece, load_pieces
+
+    [(piece, cam, off)] = load_pieces(ctx, "cam")
+    edge = 30
+    placed = [
+        (Piece(piece.rush, 0.0, 1.0, 0.0, 1.0, 0, edge), cam, off),
+        (
+            Piece(
+                piece.rush,
+                1.0,
+                2.0,
+                (edge + gap_frames) / FPS,
+                (edge + gap_frames + edge) / FPS,
+                edge + gap_frames,
+                edge + gap_frames + edge,
+            ),
+            cam,
+            off,
+        ),
+    ]
+    beat = {"id": "layout:intro-gap", "f0": a, "f1": z, "transition_frames": [z - a, 0]}
+    if direction == "out":
+        beat |= {"f0": 0, "transition_frames": [0, z - a]}
+    lay = {"crop": [0, 0, 320, 180], "cam_size": [320, 180]}
+    return _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"))
+
+
+@ffmpeg_only
+def test_camoverlay_pads_a_two_frame_morph_over_a_one_frame_intro(ctx_factory, tmp_path):
+    ctx, _ = _ctx(ctx_factory, tmp_path)
+    [got] = _morph_across_intro_gap(ctx, 1, 29, 31, "in")
+    assert (got["f0"], got["f1"]) == (29, 31)
+    assert count_frames(Path(got["clip"])) == 2
+
+
+@ffmpeg_only
+def test_camoverlay_pads_a_morph_ending_inside_an_intro_gap(ctx_factory, tmp_path):
+    ctx, _ = _ctx(ctx_factory, tmp_path)
+    [got] = _morph_across_intro_gap(ctx, 5, 28, 32, "in")
+    assert (got["f0"], got["f1"]) == (28, 32)
+    assert count_frames(Path(got["clip"])) == 4
+
+
+@ffmpeg_only
+def test_camoverlay_pads_a_morph_starting_inside_an_intro_gap(ctx_factory, tmp_path):
+    ctx, _ = _ctx(ctx_factory, tmp_path)
+    [got] = _morph_across_intro_gap(ctx, 5, 33, 37, "out")
+    assert (got["f0"], got["f1"]) == (33, 37)
+    assert count_frames(Path(got["clip"])) == 4
+
+
 def test_morph_frame_runs_from_the_card_to_the_full_frame():
     from rushes.picture import camoverlay as C
 
