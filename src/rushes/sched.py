@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import functools
 import re
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 
 # ------------------------------------------------------------------------------------------------- globs
 
@@ -110,3 +112,185 @@ def restrict(deps: Mapping[str, Iterable[str]], names: Iterable[str]) -> dict[st
     keep = list(names)
     s = set(keep)
     return {b: ancestors(deps, b) & s for b in keep}
+
+
+# ------------------------------------------------------------------------------------------------- the executor
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a stage runs: ``lane`` (``cpu``, ``gpu:<backend>``, ``remote:<machine>``) and the memory it claims on this
+    machine. ``free``: needs no slot (a skipped or switched-off stage writes an empty record and runs nothing)."""
+
+    lane: str
+    mem_gb: float = 0.0
+    free: bool = False
+
+
+@dataclass
+class Outcome:
+    ok: bool
+    failed: str | None  # the first stage that failed (None when ok)
+    states: dict[str, str] = field(default_factory=dict)  # stage -> done | failed | cancelled | pending
+
+
+def lane_kind(lane: str) -> str:
+    return lane.split(":", 1)[0]
+
+
+class Executor:
+    """Run a stage graph. ``run_one(name, placement) -> bool`` runs a stage (in a worker thread; in the calling thread
+    when ``serial``) and says whether it succeeded; an exception counts as a failure and is re-raised by ``run`` once
+    the running stages have ended (except KeyboardInterrupt in the calling thread, re-raised at once).
+
+    ``slots(lane)`` is how many stages a lane runs at once; ``budget_gb`` the memory every running stage's placement
+    shares (a stage larger than the budget runs when nothing else does). ``serial`` runs one stage at a time in
+    ``names`` order and stops at the first failure (the pre-0017 behaviour). ``on_state(name, state, placement,
+    waits_on)`` hears every change (``waiting`` with what it waits on, ``running``, ``done``, ``failed``,
+    ``cancelled``); ``missing(name)`` lists what a stage that is not ready yet waits for (default: its dependencies).
+    """
+
+    def __init__(
+        self,
+        names: list[str],
+        deps: Mapping[str, Iterable[str]],
+        place: Callable[[str], Placement],
+        run_one: Callable[[str, Placement], bool],
+        *,
+        slots: Callable[[str], int] = lambda lane: 1,
+        budget_gb: float = float("inf"),
+        serial: bool = False,
+        on_state: Callable[[str, str, Placement | None, list[str]], None] | None = None,
+        missing: Callable[[str, set[str]], list[str]] | None = None,
+        poll_s: float = 0.25,
+    ):
+        self.names = list(names)
+        self.deps = {n: set(deps.get(n, ())) & set(self.names) for n in self.names}
+        self.place = place
+        self.run_one = run_one
+        self.slots = slots
+        self.budget_gb = budget_gb
+        self.serial = serial
+        self.on_state = on_state or (lambda *a: None)
+        self.missing = missing or (lambda n, waiting_for: sorted(waiting_for))
+        self.poll_s = poll_s
+        self.state = dict.fromkeys(self.names, "pending")
+        self._cv = threading.Condition()
+        self._running: dict[str, Placement] = {}
+        self._errors: list[BaseException] = []
+        self._said: dict[str, tuple] = {}
+        self._placed: dict[str, Placement] = {}
+        self.failed: str | None = None
+
+    # -------------------------------------------------------------------------------------------- helpers
+    def _say(self, name: str, state: str, pl: Placement | None, waits: list[str]) -> None:
+        sig = (state, pl.lane if pl else None, tuple(waits))
+        if self._said.get(name) == sig:
+            return
+        self._said[name] = sig
+        self.on_state(name, state, pl, waits)
+
+    def _finish(self, name: str, ok: bool) -> None:
+        self.state[name] = "done" if ok else "failed"
+        if not ok and self.failed is None:
+            self.failed = name
+
+    def _cancel_blocked(self) -> None:
+        changed = True
+        while changed:
+            changed = False
+            for n in self.names:
+                if self.state[n] == "pending" and any(self.state[d] in ("failed", "cancelled") for d in self.deps[n]):
+                    self.state[n] = "cancelled"
+                    self._say(n, "cancelled", None, sorted(d for d in self.deps[n] if self.state[d] != "done"))
+                    changed = True
+
+    def _admit(self, pl: Placement) -> str | None:
+        """None when ``pl`` may start now, else what it waits for (``slot:<lane>`` or ``memory``)."""
+        if pl.free:
+            return None
+        busy = [p for p in self._running.values() if not p.free]
+        if sum(1 for p in busy if p.lane == pl.lane) >= max(1, int(self.slots(pl.lane))):
+            return f"slot:{pl.lane}"
+        used = sum(p.mem_gb for p in busy)
+        if busy and used + pl.mem_gb > self.budget_gb:
+            return "memory"
+        return None
+
+    def _placement(self, name: str) -> Placement:
+        if name not in self._placed:
+            self._placed[name] = self.place(name)
+        return self._placed[name]
+
+    # -------------------------------------------------------------------------------------------- run
+    def run(self) -> Outcome:
+        if self.serial:
+            return self._run_serial()
+        return self._run_dag()
+
+    def _run_serial(self) -> Outcome:
+        for n in self.names:
+            pl = self._placement(n)
+            self.state[n] = "running"
+            self._say(n, "running", pl, [])
+            ok = bool(self.run_one(n, pl))
+            self._finish(n, ok)
+            self._say(n, self.state[n], pl, [])
+            if not ok:
+                break
+        return Outcome(self.failed is None, self.failed, dict(self.state))
+
+    def _worker(self, name: str, pl: Placement) -> None:
+        ok = False
+        try:
+            ok = bool(self.run_one(name, pl))
+        except BaseException as e:  # noqa: BLE001 - handed to the calling thread
+            with self._cv:
+                self._errors.append(e)
+        finally:
+            with self._cv:
+                self._running.pop(name, None)
+                self._finish(name, ok)
+                self._say(name, self.state[name], pl, [])
+                self._cv.notify_all()
+
+    def _run_dag(self) -> Outcome:
+        with self._cv:
+            while True:
+                self._cancel_blocked()
+                if self._errors:  # an exception (Ctrl-C, a bug) left a stage: start nothing more
+                    for n in self.names:
+                        if self.state[n] == "pending":
+                            self.state[n] = "cancelled"
+                            self._say(n, "cancelled", None, [])
+                pending = [n for n in self.names if self.state[n] == "pending"]
+                if not pending and not self._running:
+                    break
+                started = False
+                for n in pending:
+                    waiting_for = {d for d in self.deps[n] if self.state[d] != "done"}
+                    if waiting_for:
+                        self._say(n, "waiting", None, list(self.missing(n, waiting_for)))
+                        continue
+                    pl = self._placement(n)
+                    why = self._admit(pl)
+                    if why is not None:
+                        self._say(n, "waiting", pl, [why])
+                        continue
+                    self.state[n] = "running"
+                    self._running[n] = pl
+                    self._say(n, "running", pl, [])
+                    threading.Thread(target=self._worker, args=(n, pl), name=f"stage-{n}", daemon=True).start()
+                    started = True
+                if started:
+                    continue
+                if not self._running:  # nothing runs and nothing can start: only a bug in the graph gets here
+                    raise RuntimeError(f"scheduler stalled with {pending} pending")
+                self._cv.wait(self.poll_s)
+        if self._errors:
+            raise self._errors[0]
+        return Outcome(self.failed is None and all(s == "done" for s in self.state.values()), self.failed, dict(self.state))
+
+    def running(self) -> dict[str, Placement]:
+        with self._cv:
+            return dict(self._running)

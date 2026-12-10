@@ -10,6 +10,9 @@ skip = []
 
 [hardware]
 accel = "auto"
+encode = "auto"
+schedule = "dag"
+parallel = 0
 codec = "h264"
 quality = 20
 max_memory_gb = 0

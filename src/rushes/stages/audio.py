@@ -306,7 +306,14 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
     inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
     outputs=["work/mix.wav", "work/audio.json", "work/voice_bus.wav", "work/fx_bus.wav"],
     tool="ffmpeg",
-    writes=["work/df/**", "work/mix_trim.wav", "work/voice_clean.wav", "work/voice_edit.wav", "work/voice_music.wav"],
+    writes=[
+        "work/df/**",
+        "work/denoise/**",
+        "work/mix_trim.wav",
+        "work/voice_clean.wav",
+        "work/voice_edit.wav",
+        "work/voice_music.wav",
+    ],
 )
 def audio(ctx: Ctx) -> None:
     """Cut the master audio to the EDL (crossfaded joins, ``audio.joins``), clean and level the voice, normalise to the target loudness."""

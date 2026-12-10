@@ -1,0 +1,252 @@
+"""The DAG executor (rushes.sched, ADR 0017): properties on random graphs, then the pipeline's use of it."""
+
+import json
+import threading
+import time
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from rushes.events import Events, check_sequence
+from rushes.sched import Executor, Placement, derive_deps, descendants, overlap, topo_order
+
+# ------------------------------------------------------------------------------------------------- random graphs
+
+
+@st.composite
+def dags(draw, max_n: int = 9):
+    """A random DAG over s0..sN (edges only from lower to higher index, so acyclic), as declarations: stage i makes
+    f{i}, needs the files of its dependencies."""
+    n = draw(st.integers(1, max_n))
+    names = [f"s{i}" for i in range(n)]
+    deps = {names[i]: set(draw(st.sets(st.sampled_from(names[:i]), max_size=3)) if i else set()) for i in range(n)}
+    return names, deps
+
+
+def _decls(deps):
+    needs = {b: [f"work/{a}.json" for a in sorted(ds)] for b, ds in deps.items()}
+    makes = {a: [f"work/{a}.json"] for a in deps}
+    return needs, makes
+
+
+@settings(max_examples=60, deadline=None)
+@given(dags())
+def test_derived_graph_and_order_respect_every_dependency(g):
+    names, deps = g
+    needs, makes = _decls(deps)
+    derived = derive_deps(needs, makes)
+    assert derived == deps
+    order = topo_order(derived, names)
+    pos = {n: i for i, n in enumerate(order)}
+    assert sorted(order) == sorted(names)
+    assert all(pos[a] < pos[b] for b, ds in derived.items() for a in ds)
+
+
+def test_a_cycle_is_refused():
+    with pytest.raises(ValueError, match="cycle"):
+        topo_order({"a": {"b"}, "b": {"a"}})
+
+
+def test_glob_overlap():
+    assert overlap("work/overlays/*.json", "work/overlays/camoverlay.json")
+    assert overlap("work/matte/**", "work/matte/**")
+    assert not overlap("work/mezz/**", "work/mezz.json")
+    assert not overlap("work/short*.wav", "work/mix.wav")
+
+
+class Recorder:
+    """A fake stage runner: records start/stop times and which files exist when a stage starts."""
+
+    def __init__(self, deps, fail=(), lanes=None, mem=None, sleep=0.004):
+        self.deps, self.fail, self.sleep = deps, set(fail), sleep
+        self.lanes, self.mem = lanes or {}, mem or {}
+        self.made: set[str] = set()
+        self.log: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+        self.running: dict[str, Placement] = {}
+        self.peak_lane: dict[str, int] = {}
+        self.peak_mem = 0.0
+        self.violations: list[str] = []
+
+    def place(self, n):
+        return Placement(self.lanes.get(n, "cpu"), self.mem.get(n, 1.0))
+
+    def run(self, n, pl):
+        with self.lock:
+            missing = [a for a in self.deps[n] if a not in self.made]
+            if missing:
+                self.violations.append(f"{n} started before {missing} existed")
+            self.running[n] = pl
+            self.log.append(("start", n))
+            per = sum(1 for p in self.running.values() if p.lane == pl.lane)
+            self.peak_lane[pl.lane] = max(self.peak_lane.get(pl.lane, 0), per)
+            self.peak_mem = max(self.peak_mem, sum(p.mem_gb for p in self.running.values()))
+        time.sleep(self.sleep)
+        with self.lock:
+            del self.running[n]
+            self.log.append(("end", n))
+            if n in self.fail:
+                return False
+            self.made.add(n)
+        return True
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(dags(), st.integers(1, 3), st.data())
+def test_executor_respects_deps_slots_and_memory(g, cpu_slots, data):
+    names, deps = g
+    lanes = {n: data.draw(st.sampled_from(["cpu", "gpu:vaapi", "remote:pc"])) for n in names}
+    mem = {n: data.draw(st.sampled_from([0.5, 1.0, 3.0, 9.0])) for n in names}
+    budget = 4.0
+    rec = Recorder(deps, lanes=lanes, mem=mem)
+    ex = Executor(
+        names, deps, rec.place, rec.run, slots=lambda lane: cpu_slots if lane == "cpu" else 1, budget_gb=budget, poll_s=0.01
+    )
+    out = ex.run()
+    assert out.ok and not rec.violations, rec.violations
+    assert all(s == "done" for s in out.states.values())
+    for lane, peak in rec.peak_lane.items():
+        assert peak <= (cpu_slots if lane == "cpu" else 1), (lane, peak)
+    # the budget holds, except a stage bigger than it, which runs alone
+    assert rec.peak_mem <= max(budget, max(mem.values())) + 1e-9
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(dags(), st.data())
+def test_a_failure_cancels_exactly_its_dependants(g, data):
+    names, deps = g
+    bad = data.draw(st.sampled_from(names))
+    rec = Recorder(deps, fail=[bad])
+    out = Executor(names, deps, rec.place, rec.run, slots=lambda lane: 3, poll_s=0.01).run()
+    assert not out.ok and out.failed == bad
+    down = descendants(deps, bad)
+    for n in names:
+        if n == bad:
+            assert out.states[n] == "failed"
+        elif n in down:
+            assert out.states[n] == "cancelled", n
+        else:
+            assert out.states[n] == "done", n  # independent stages still finish
+
+
+def test_independent_stages_overlap():
+    deps = {"ingest": set(), "analyze": {"ingest"}, "transcribe": {"ingest"}, "cut": {"transcribe"}}
+    rec = Recorder(deps, sleep=0.15)
+    Executor(list(deps), deps, rec.place, rec.run, slots=lambda lane: 2, poll_s=0.01).run()
+    i = rec.log.index(("start", "analyze"))
+    j = rec.log.index(("start", "transcribe"))
+    assert max(i, j) < min(rec.log.index(("end", "analyze")), rec.log.index(("end", "transcribe")))
+
+
+def test_serial_mode_keeps_the_order_and_stops_at_the_first_failure():
+    deps = {"a": set(), "b": set(), "c": {"a"}, "d": set()}
+    rec = Recorder(deps, fail=["b"])
+    out = Executor(list(deps), deps, rec.place, rec.run, serial=True).run()
+    assert [n for k, n in rec.log if k == "start"] == ["a", "b"]
+    assert out.failed == "b" and out.states["c"] == "pending" and out.states["d"] == "pending"
+
+
+def test_a_big_stage_runs_alone_and_waits_say_why():
+    deps = {"a": set(), "b": set()}
+    said = []
+    rec = Recorder(deps, mem={"a": 10.0, "b": 1.0}, sleep=0.05)
+    Executor(
+        list(deps),
+        deps,
+        rec.place,
+        rec.run,
+        slots=lambda lane: 4,
+        budget_gb=4.0,
+        on_state=lambda n, s, pl, w: said.append((n, s, tuple(w))),
+        poll_s=0.01,
+    ).run()
+    assert rec.peak_mem == 10.0
+    assert ("b", "waiting", ("memory",)) in said
+
+
+def test_waiting_names_the_missing_inputs():
+    deps = {"a": set(), "b": {"a"}}
+    said = []
+    rec = Recorder(deps, sleep=0.05)
+    Executor(
+        list(deps),
+        deps,
+        rec.place,
+        rec.run,
+        on_state=lambda n, s, pl, w: said.append((n, s, tuple(w))),
+        missing=lambda n, w: [f"work/{x}.json" for x in sorted(w)],
+        poll_s=0.01,
+    ).run()
+    assert ("b", "waiting", ("work/a.json",)) in said
+
+
+# ------------------------------------------------------------------------------------------------- events
+
+
+def test_interleaved_dag_events_are_well_formed(tmp_path):
+    ev = Events(work_file=False)
+    lines = []
+
+    class Sink:
+        def write(self, s):
+            lines.append(json.loads(s))
+
+        def flush(self):
+            pass
+
+    ev.sinks.append(Sink())
+    deps = {"ingest": [], "analyze": ["ingest"], "transcribe": ["ingest"]}
+    ev.start_run(tmp_path, list(deps), take="t", profile="p", mode="dag", deps=deps)
+    ev.stage_start("ingest", "source", lane="cpu")
+    ev.done("miss")
+    ev.waiting("transcribe", ["slot:cpu"], lane="cpu")
+    barrier = threading.Barrier(2)
+
+    def stage(name):
+        ev.stage_start(name, "source", lane="cpu")
+        barrier.wait()
+        ev.progress(fraction=0.5)
+        barrier.wait()
+        ev.done("miss")
+
+    ts = [threading.Thread(target=stage, args=(n,)) for n in ("analyze", "transcribe")]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    ev.end_run(True, None)
+    assert check_sequence(lines) == [], check_sequence(lines)
+    prog = [e for e in lines if e["type"] == "progress"]
+    assert {e["stage"] for e in prog} == {"analyze", "transcribe"} and all(e["lane"] == "cpu" for e in prog)
+    assert [e for e in lines if e["type"] == "waiting"][0]["waits_on"] == ["slot:cpu"]
+
+
+def test_check_sequence_catches_a_stage_started_before_its_dependency_ended(tmp_path):
+    base = {"schema": "rushes.event/1", "t": 1.0, "run": "r"}
+    evs = [
+        {**base, "type": "run_start", "stage": None, "stages": ["a", "b"], "mode": "dag", "deps": {"b": ["a"]}},
+        {**base, "type": "start", "stage": "a", "index": 0, "of": 2},
+        {**base, "type": "start", "stage": "b", "index": 1, "of": 2},
+        {**base, "type": "done", "stage": "a", "secs": 0.1, "cache": "miss"},
+        {**base, "type": "done", "stage": "b", "secs": 0.1, "cache": "miss"},
+        {**base, "type": "run_end", "stage": None, "ok": True, "failed": None, "secs": 0.2},
+    ]
+    for i, e in enumerate(evs):
+        e["seq"] = i
+    assert any("starts before ['a'] ended" in p for p in check_sequence(evs))
+
+
+def test_cli_serial_flag_reaches_the_runner(tmp_path, monkeypatch):
+    """`rushes run --serial` runs one stage at a time (ADR 0017); without it the profile decides (dag by default)."""
+    from rushes import pipeline
+    from rushes.cli import main
+
+    seen = []
+    monkeypatch.setattr(pipeline, "run", lambda ctx, *a, **kw: seen.append(pipeline.schedule_mode(ctx)) or True)
+    take = tmp_path / "take"
+    take.mkdir()
+    (take / "take.mp4").write_bytes(b"\0")
+    for extra in (["--serial"], []):
+        main(["run", str(take), "--hardware", "cpu", "--out", str(tmp_path / "out"), "--json", *extra])
+    assert seen == ["serial", "dag"]

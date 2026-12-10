@@ -254,7 +254,15 @@ def in_source_order(pieces: list[dict]) -> bool:
 @stage(
     "render",
     reads=[
-        *("render", "hardware.accel", "hardware.codec", "hardware.quality", "captions.burn", "brand_values.font_dir"),
+        *(
+            "render",
+            "hardware.accel",
+            "hardware.encode",
+            "hardware.codec",
+            "hardware.quality",
+            "captions.burn",
+            "brand_values.font_dir",
+        ),
         *("cache.range_max_gb", *MEZZANINE_KEYS),
     ],
     inputs=_inputs,
@@ -265,7 +273,13 @@ def in_source_order(pieces: list[dict]) -> bool:
         *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
         *("work/camoverlay/**", "work/graphics/**"),  # the overlay clips the manifests name
     ],
-    writes=["out/master.json", "out/qa.json", "work/render/**"],  # qa.json: removed (a new master is ungated) or failed
+    writes=[
+        "out/master.json",
+        "out/master.part.mp4",
+        "out/qa.json",
+        "work/render/**",
+        "work/master.filter",
+    ],  # qa.json: removed (a new master is ungated) or failed
     mem_gb=2.0,
 )
 def render(ctx: Ctx) -> None:

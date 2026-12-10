@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.event/1",
   "title": "Run event (rushes run --events, work/events.ndjson)",
-  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate / frame / device, exactly one terminal event (done or error), and finally run_end. seq increases by one per event within a run.",
+  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate / frame / device, exactly one terminal event (done or error), and finally run_end. In a dag run (ADR 0017) stages overlap and a stage may announce waiting before its start. seq increases by one per event within a run.",
   "type": "object",
   "required": [
     "schema",
@@ -26,6 +26,7 @@
         "error",
         "frame",
         "device",
+        "waiting",
         "run_end"
       ]
     },
@@ -57,6 +58,24 @@
         "minLength": 1
       },
       "description": "run_start: the stages this run goes through, in order."
+    },
+    "mode": {
+      "enum": [
+        "serial",
+        "dag"
+      ],
+      "description": "run_start: serial (one stage at a time, in stages order) or dag (stages start as soon as their inputs exist, ADR 0017)."
+    },
+    "deps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "description": "run_start: stage -> the stages of this run it waits for (the derived stage graph)."
     },
     "take": {
       "type": "string"
@@ -182,6 +201,19 @@
       "type": "string",
       "minLength": 1,
       "description": "device: the engine id (<family>/<name>)."
+    },
+    "lane": {
+      "type": "string",
+      "minLength": 1,
+      "description": "start / progress / done / error / waiting: where the stage runs: cpu, gpu:<backend> (a local GPU or encoder) or remote:<machine>."
+    },
+    "waits_on": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "waiting: what the stage waits for: missing inputs (work/words.json), or slot:<lane> / memory when its inputs exist but the lane or the memory budget is full."
     }
   },
   "additionalProperties": false,
@@ -424,6 +456,30 @@
         "required": [
           "stage",
           "backend"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "waiting"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "waits_on"
         ],
         "properties": {
           "stage": {

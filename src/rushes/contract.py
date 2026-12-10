@@ -161,8 +161,9 @@ def events_contract() -> dict:
 
 
 _EVENT_MEANING = {
-    "run_start": "`stages` (in order), `take`, `outdir`, `profile`",
-    "start": "a stage starts: `stage`, `layer`, `index` of `of`",
+    "run_start": "`stages` (in order), `take`, `outdir`, `profile`, `mode` (serial / dag), `deps` (stage -> stages it waits for)",
+    "waiting": "a stage cannot start yet: `waits_on` (missing inputs, `slot:<lane>` or `memory`), `lane`",
+    "start": "a stage starts: `stage`, `layer`, `index` of `of`, `lane` (cpu, gpu:<backend>, remote:<machine>)",
     "progress": "`fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known)",
     "preview": "a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece`",
     "gate": "one quality gate: `gate`, `ok`, `warn_only`",

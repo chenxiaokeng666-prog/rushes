@@ -1,6 +1,7 @@
 """The stage graph is derived from declared data dependencies, and the declarations are checked (ADR 0017)."""
 
 import itertools
+import json
 from pathlib import Path
 
 import pytest
@@ -99,3 +100,20 @@ def test_every_cache_input_is_a_declared_need(sample_run, stages):
             rel = [p.relative_to(ctx.outdir).as_posix() for p in paths if p.is_relative_to(ctx.outdir)]
             undeclared = [r for r in rel if not any(matches(d, r) for d in _declared(st, prof))]
             assert not undeclared, f"{name}: {st.name} keys on undeclared {undeclared}"
+
+
+@pytest.mark.e2e
+def test_recorded_access_matches_declarations(sample_run, stages):
+    """The session's sample-take run ran under the access recorder (tests/access_recorder.py): every run-folder file
+    a stage read is declared or its own, every file it wrote is in its footprint."""
+    rec = json.loads((sample_run.base / "access.json").read_text())
+    prof = _profile("render.width=640", "render.height=360")
+    assert set(rec) >= {"ingest", "transcribe", "cut", "render", "qa"}, sorted(rec)
+    problems = []
+    for name, acc in rec.items():
+        st = stages[name]
+        allowed_read = _declared(st, prof)
+        allowed_write = [*st.footprint, *RUNNER_FILES]
+        problems += [f"{name} read {r}" for r in acc["read"] if not any(matches(d, r) for d in allowed_read)]
+        problems += [f"{name} wrote {w}" for w in acc["write"] if not any(matches(d, w) for d in allowed_write)]
+    assert not problems, "\n".join(problems)

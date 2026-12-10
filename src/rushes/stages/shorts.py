@@ -63,7 +63,7 @@ def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> l
     "shorts",
     reads=[
         *("shorts", "captions", "brand_values", "picture", "platforms"),
-        *("hardware.accel", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
+        *("hardware.accel", "hardware.encode", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
     ],
     inputs=[
         *("work/edl.json", "work/ingest.json", "work/words_out.json", "work/mix.wav", "work/picture.json"),
@@ -71,7 +71,7 @@ def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> l
     ],
     outputs=["out/shorts.json"],
     tool="ffmpeg",
-    writes=["work/short*.ass", "work/short*.wav", "out/short_*.mp4"],
+    writes=["work/short*.ass", "work/short*.wav", "work/short_*.filter", "out/short_*.mp4", "out/short_*.part.mp4"],
 )
 def shorts(ctx: Ctx) -> None:
     """Find stand-alone 9:16 clips (whole sentences, strong opener) and render them with word-highlight captions."""
