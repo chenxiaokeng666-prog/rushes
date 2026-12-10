@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import shutil
+import signal
+import threading
 from dataclasses import dataclass, field
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from PIL import Image
 
@@ -22,6 +27,11 @@ _URL_PARTS_RE = re.compile(r"^(https?)://([^/?#]+)([^?#]*)", re.IGNORECASE)
 _MAX_BOX_WORDS = 12_000
 _MAX_BOX_PHRASE_WORDS = 24
 _MAX_BOX_TEXT_NODES = 20_000
+LOCAL_PAGE_MAX_FILES = 200
+LOCAL_PAGE_MAX_BYTES = 50 * 1024 * 1024
+LOCAL_PAGE_EXTENSIONS = frozenset(
+    {".html", ".htm", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".woff", ".woff2", ".ttf"}
+)
 _DISABLED_BROWSER_FEATURES = (
     "NetworkPrediction",
     "NoStatePrefetch",
@@ -34,6 +44,9 @@ _DISABLED_BROWSER_FEATURES = (
     "SpeculationRulesPrefetchProxy",
     "SpeculationRulesPrefetchWithSubresources",
 )
+_CSS_COMMENTS_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)'\"]*?))\s*\)", re.IGNORECASE)
+_CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?(?:\"([^\"]*)\"|'([^']*)'|([^\s;)'\"]+))", re.IGNORECASE)
 
 
 def _url_parts(raw: object) -> tuple[str, str, str] | None:
@@ -87,6 +100,8 @@ def _sanitize_text_urls(raw: object) -> str:
 def safe_error(error: object) -> str:
     """Map local capture exceptions to a short artifact-safe vocabulary."""
     message = str(error).casefold()
+    if "deadline" in message or "timed out" in message:
+        return "local HTML capture timed out"
     if "phrase" in message and "not found" in message:
         return "source phrase not found"
     if "outside" in message or "network" in message or "file://" in message:
@@ -213,13 +228,168 @@ def _file_url_path(url: str) -> Path | None:
     return Path("/" + decoded.lstrip("/"))
 
 
-def _local_route(root: Path):
-    """Build a Playwright route handler that allows only files resolving beneath ``root``."""
-    allowed_root = root.resolve()
+class _LocalAssetParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets: list[str] = []
+        self.stylesheets: list[str] = []
+        self.css: list[str] = []
+        self._in_style = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name.casefold(): value or "" for name, value in attrs}
+        tag = tag.casefold()
+        if tag == "img":
+            if values.get("src"):
+                self.assets.append(values["src"])
+        elif tag == "link" and "stylesheet" in values.get("rel", "").casefold().split() and values.get("href"):
+            self.stylesheets.append(values["href"])
+        if values.get("srcset"):
+            self.assets.extend(_srcset_urls(values["srcset"]))
+        if values.get("style"):
+            self.css.append(values["style"])
+        if tag == "style":
+            self._in_style = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "style":
+            self._in_style = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self.css.append(data)
+
+
+def _srcset_urls(value: str) -> list[str]:
+    return [part.strip().split(maxsplit=1)[0] for part in value.split(",") if part.strip()]
+
+
+def _css_urls(value: str) -> list[str]:
+    css = _CSS_COMMENTS_RE.sub("", value)
+    matches = [next(item for item in match.groups() if item is not None).strip() for match in _CSS_URL_RE.finditer(css)]
+    matches += [next(item for item in match.groups() if item is not None).strip() for match in _CSS_IMPORT_RE.finditer(css)]
+    return [item for item in matches if item]
+
+
+def _reference_path(base: Path, value: str) -> Path | None:
+    try:
+        parts = urlsplit(value.strip())
+        if parts.scheme or parts.netloc:
+            return None
+        decoded = unquote(parts.path)
+        if not decoded or "\x00" in decoded:
+            return None
+        path = Path(decoded)
+        return path if path.is_absolute() else base / path
+    except (UnicodeError, ValueError):
+        return None
+
+
+def local_page_files(html: Path, notice=None) -> list[Path]:  # noqa: ANN001
+    """Return the bounded local files an HTML card may read, without walking its directory."""
+    declared = Path(html).expanduser().absolute()
+    ignored: dict[str, int] = {}
+    files: list[Path] = []
+    seen: set[Path] = set()
+    candidates: set[str] = set()
+    total = 0
+
+    def ignore(reason: str) -> None:
+        ignored[reason] = ignored.get(reason, 0) + 1
+
+    try:
+        root = declared.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        ignore("missing HTML directory")
+        root = declared.parent
+
+    def accept(candidate: Path | None) -> Path | None:
+        nonlocal total
+        if candidate is None:
+            ignore("non-local reference")
+            return None
+        key = os.path.abspath(os.fspath(candidate))
+        if key not in candidates and len(candidates) >= LOCAL_PAGE_MAX_FILES:
+            ignore("file-count cap")
+            return None
+        candidates.add(key)
+        try:
+            resolved = candidate.resolve(strict=True)
+            relative = resolved.relative_to(root)
+            stat = resolved.stat()
+        except (OSError, RuntimeError, ValueError):
+            ignore("missing or outside the HTML directory")
+            return None
+        if any(part.startswith(".") for part in relative.parts):
+            ignore("dotfile")
+            return None
+        if resolved.suffix.casefold() not in LOCAL_PAGE_EXTENSIONS:
+            ignore("disallowed extension")
+            return None
+        if not resolved.is_file():
+            ignore("not a regular file")
+            return None
+        if resolved in seen:
+            return resolved
+        if stat.st_size > LOCAL_PAGE_MAX_BYTES - total:
+            ignore("size cap")
+            return None
+        seen.add(resolved)
+        files.append(resolved)
+        total += stat.st_size
+        return resolved
+
+    source = accept(declared)
+    if source is not None and source.suffix.casefold() not in {".html", ".htm"}:
+        files.remove(source)
+        seen.remove(source)
+        total -= source.stat().st_size
+        ignore("HTML source extension")
+        source = None
+    if source is not None:
+        parser = _LocalAssetParser()
+        try:
+            parser.feed(source.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, UnicodeError):
+            ignore("unreadable HTML")
+        else:
+            for value in parser.assets:
+                accept(_reference_path(source.parent, value))
+            stylesheets = []
+            for value in parser.stylesheets:
+                stylesheet = accept(_reference_path(source.parent, value))
+                if stylesheet is not None and stylesheet.suffix.casefold() == ".css":
+                    stylesheets.append(stylesheet)
+                elif stylesheet is not None:
+                    ignore("stylesheet is not CSS")
+            for css in parser.css:
+                for value in _css_urls(css):
+                    accept(_reference_path(source.parent, value))
+            for stylesheet in stylesheets:
+                try:
+                    css = stylesheet.read_text(encoding="utf-8", errors="replace")
+                except (OSError, UnicodeError):
+                    ignore("unreadable CSS")
+                    continue
+                for value in _css_urls(css):
+                    accept(_reference_path(stylesheet.parent, value))
+    if notice is not None:
+        for reason, count in sorted(ignored.items()):
+            notice(f"ignored {count} local HTML asset reference(s): {reason}")
+    return files
+
+
+def _local_route(html: Path, notice=None):  # noqa: ANN001
+    """Build a route handler allowing exactly the bounded files referenced by one HTML card."""
+    allowed = set(local_page_files(html, notice))
 
     def guard(route, request) -> None:  # noqa: ANN001
         requested = _file_url_path(str(request.url))
-        if requested is not None and requested.resolve().is_relative_to(allowed_root):
+        try:
+            resolved = requested.resolve(strict=True) if requested is not None else None
+        except (OSError, RuntimeError):
+            resolved = None
+        if resolved in allowed:
             route.continue_()
         else:
             route.abort("blockedbyclient")
@@ -236,63 +406,155 @@ def _close_quietly(owner) -> None:  # noqa: ANN001
             pass
 
 
+def _driver_process(*owners):  # noqa: ANN001, ANN202
+    for owner in owners:
+        if owner is None:
+            continue
+        implementation = getattr(owner, "_impl_obj", owner)
+        connection = getattr(implementation, "_connection", None) or getattr(owner, "_connection", None)
+        transport = getattr(connection, "_transport", None)
+        process = getattr(transport, "_proc", None)
+        if process is not None:
+            return process
+    return None
+
+
+def _descendant_pids(pid: int) -> list[int]:
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        parent = pending.pop()
+        try:
+            children = [int(value) for value in Path(f"/proc/{parent}/task/{parent}/children").read_text().split()]
+        except (OSError, ValueError):
+            children = []
+        found.extend(children)
+        pending.extend(children)
+    return found
+
+
+def _kill_playwright(*owners) -> None:  # noqa: ANN002
+    """Kill the Playwright driver and its Chromium process tree after the card deadline."""
+    process = _driver_process(*owners)
+    if process is None:
+        return
+    pid = int(process.pid)
+    if os.name == "posix":
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except OSError:
+            pass
+        for child in reversed(_descendant_pids(pid)):
+            try:
+                os.kill(child, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:  # pragma: no cover - Playwright's process handle is the portable fallback
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _stop_quietly(*owners) -> None:  # noqa: ANN002
+    for owner in owners:
+        stop = getattr(owner, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:  # noqa: BLE001 - a killed driver makes stop fail normally
+                pass
+            return
+
+
 def capture_html(html: Path, phrase: str, image: Path, *, timeout_ms: int = 15_000) -> dict:
-    """Render one local HTML file with JavaScript off and every non-local-directory request blocked."""
-    source = Path(html).expanduser().resolve()
-    if not source.is_file():
-        raise FileNotFoundError(f"local HTML file does not exist: {source.name}")
+    """Render one bounded local HTML page in an offline browser with one wall-clock deadline."""
+    allowed = local_page_files(html)
+    if not allowed:
+        raise FileNotFoundError("local HTML file does not exist or is not allowed")
+    source = allowed[0]
     phrase = safe_phrase(phrase)
     sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
     image.parent.mkdir(parents=True, exist_ok=True)
     tmp = image.with_suffix(".part.png")
-    browser = context = None
-    with sync_playwright() as pw:
+    manager = sync_playwright()
+    pw = browser = context = None
+    finished = threading.Event()
+    expired = threading.Event()
+
+    def expire() -> None:
+        if not finished.wait(timeout_ms / 1000):
+            expired.set()
+            _kill_playwright(manager, pw, browser)
+
+    watchdog = threading.Thread(target=expire, name="rushes-card-browser-deadline", daemon=True)
+    watchdog.start()
+    failure: Exception | None = None
+    try:
+        pw = manager.start()
         browser = pw.chromium.launch(
             headless=True,
             timeout=timeout_ms,
             args=[
                 "--disable-background-networking",
                 "--disable-preconnect",
+                "--disable-webrtc",
                 "--dns-prefetch-disable",
                 f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}",
+                "--enforce-webrtc-ip-permission-check",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             ],
         )
-        try:
-            context = browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                device_scale_factor=2,
-                color_scheme="dark",
-                locale="en-US",
-                java_script_enabled=False,
-                storage_state=None,
-                service_workers="block",
-            )
-            context.clear_cookies()
-            clear_permissions = getattr(context, "clear_permissions", None)
-            if callable(clear_permissions):
-                clear_permissions()
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.route("**/*", _local_route(source.parent))
-            page.goto(source.as_uri(), wait_until="domcontentloaded", timeout=timeout_ms)
-            page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=timeout_ms)
-            boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
-            metadata = page.evaluate(
-                """() => {
-                  const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
-                  return {
-                    title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
-                    publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
-                    date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
-                  };
-                }"""
-            )
-        finally:
-            _close_quietly(context)
-            _close_quietly(browser)
+        context = browser.new_context(
+            viewport={"width": 1920, "height": 1080},
+            device_scale_factor=2,
+            color_scheme="dark",
+            locale="en-US",
+            java_script_enabled=False,
+            storage_state=None,
+            service_workers="block",
+        )
+        context.clear_cookies()
+        clear_permissions = getattr(context, "clear_permissions", None)
+        if callable(clear_permissions):
+            clear_permissions()
+        page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+        page.route("**/*", _local_route(source))
+        page.route_web_socket("**/*", lambda websocket: websocket.close())
+        page.goto(source.as_uri(), wait_until="domcontentloaded", timeout=timeout_ms)
+        page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=timeout_ms)
+        boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
+        metadata = page.evaluate(
+            """() => {
+              const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
+              return {
+                title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
+                publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
+                date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
+              };
+            }"""
+        )
+    except Exception as error:  # noqa: BLE001 - translate an expired browser session after cleanup
+        failure = error
+    finally:
+        _close_quietly(context)
+        _close_quietly(browser)
+        _stop_quietly(pw, manager)
+        finished.set()
+        watchdog.join(timeout=0.1)
+    if expired.is_set():
+        tmp.unlink(missing_ok=True)
+        raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline")
+    if failure is not None:
+        tmp.unlink(missing_ok=True)
+        raise failure
     tmp.replace(image)
     with Image.open(image) as opened:
         width, height = opened.size

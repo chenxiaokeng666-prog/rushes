@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -223,14 +225,111 @@ def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, fixture_name,
         assert image.width >= 1000 and image.height >= 700
 
 
-def test_local_route_allows_only_resolved_files_beneath_html_directory(tmp_path):
+def test_local_page_files_include_only_referenced_bounded_assets(tmp_path):
+    from rushes.cards import local_page_files
+
+    root = tmp_path / "source"
+    (root / "styles").mkdir(parents=True)
+    (root / "images").mkdir()
+    (root / "fonts").mkdir()
+    html = root / "index.html"
+    html.write_text(
+        """<link rel="stylesheet" href="styles/main.css">
+        <style>.hero { background: url('images/inline.webp') }</style>
+        <img src="images/main.png" srcset="images/two.jpg 2x, images/three.gif 3x">
+        <img src=".secret.png"><img src="unrelated.txt"><img src="escape.png">"""
+    )
+    (root / "styles" / "main.css").write_text(
+        "@import 'theme.css'; .icon { background: url('../images/icon.svg') } @font-face { src: url('../fonts/body.woff2') }"
+    )
+    (root / "styles" / "theme.css").write_text("body { background: url('../images/nested.png') }")
+    for name in ("inline.webp", "main.png", "two.jpg", "three.gif", "icon.svg", "nested.png"):
+        (root / "images" / name).write_bytes(b"asset")
+    (root / "fonts" / "body.woff2").write_bytes(b"font")
+    (root / ".secret.png").write_bytes(b"secret")
+    (root / "unrelated.txt").write_text("unrelated")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"outside")
+    (root / "escape.png").symlink_to(outside)
+    notices = []
+
+    got = local_page_files(html, notices.append)
+
+    assert {path.relative_to(root).as_posix() for path in got} == {
+        "index.html",
+        "styles/main.css",
+        "styles/theme.css",
+        "images/inline.webp",
+        "images/main.png",
+        "images/two.jpg",
+        "images/three.gif",
+        "images/icon.svg",
+        "fonts/body.woff2",
+    }
+    assert root / "images" / "nested.png" not in got  # imported CSS is not followed a second level
+    assert notices and any("dotfile" in notice for notice in notices)
+    assert any("outside" in notice for notice in notices)
+    assert any("extension" in notice for notice in notices)
+
+
+def test_local_page_files_enforce_file_and_byte_caps(tmp_path):
+    from rushes.cards import LOCAL_PAGE_MAX_BYTES, LOCAL_PAGE_MAX_FILES, local_page_files
+
+    html = tmp_path / "index.html"
+    names = [f"image-{number}.png" for number in range(LOCAL_PAGE_MAX_FILES)]
+    html.write_text("".join(f'<img src="{name}">' for name in names) + '<img src="huge.png">')
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    with (tmp_path / "huge.png").open("wb") as file:
+        file.truncate(LOCAL_PAGE_MAX_BYTES + 1)
+    notices = []
+
+    got = local_page_files(html, notices.append)
+
+    assert len(got) == LOCAL_PAGE_MAX_FILES
+    assert any("file-count cap" in notice for notice in notices)
+
+    html.write_text('<img src="huge.png">')
+    notices.clear()
+    assert local_page_files(html, notices.append) == [html.resolve()]
+    assert any("size cap" in notice for notice in notices)
+
+
+def test_cards_inputs_do_not_walk_the_html_directory(ctx_factory, tmp_path, monkeypatch):
+    from rushes.stages import cards as stage
+
+    html = tmp_path / "page.html"
+    image = tmp_path / "shown.png"
+    unrelated = tmp_path / "unrelated.png"
+    html.write_text('<img src="shown.png">')
+    image.write_bytes(b"shown")
+    unrelated.write_bytes(b"unrelated")
+    ctx = ctx_factory(
+        **{
+            "cards.enabled": True,
+            "cards.sources": [{"phrase": "page", "url": "https://example.com", "html": str(html)}],
+        }
+    )
+    monkeypatch.setattr(stage, "browser_info", lambda: {"playwright": "test", "chromium_exists": True})
+
+    inputs = stage._inputs(ctx)
+
+    assert html.resolve() in inputs and image.resolve() in inputs
+    assert unrelated.resolve() not in inputs
+
+
+def test_local_route_allows_only_discovered_page_files(tmp_path):
     from rushes.cards import _local_route
 
     root = tmp_path / "source"
     root.mkdir()
+    html = root / "index.html"
     inside = root / "style.css"
+    unreferenced = root / "unreferenced.css"
     outside = tmp_path / "secret.css"
+    html.write_text('<link rel="stylesheet" href="style.css">')
     inside.write_text("body {}")
+    unreferenced.write_text("body {}")
     outside.write_text("secret")
     actions = []
 
@@ -241,10 +340,149 @@ def test_local_route_allows_only_resolved_files_beneath_html_directory(tmp_path)
         def abort(self, reason):  # noqa: ANN001
             actions.append(("block", reason))
 
-    guard = _local_route(root)
-    for url in (inside.as_uri(), outside.as_uri(), "https://example.com/style.css", "data:text/plain,test"):
+    guard = _local_route(html)
+    for url in (
+        html.as_uri(),
+        inside.as_uri(),
+        unreferenced.as_uri(),
+        outside.as_uri(),
+        "https://example.com/style.css",
+        "data:text/plain,test",
+    ):
         guard(Route(), type("Request", (), {"url": url})())
-    assert actions == ["allow", ("block", "blockedbyclient"), ("block", "blockedbyclient"), ("block", "blockedbyclient")]
+    assert actions == [
+        "allow",
+        "allow",
+        ("block", "blockedbyclient"),
+        ("block", "blockedbyclient"),
+        ("block", "blockedbyclient"),
+        ("block", "blockedbyclient"),
+    ]
+
+
+class _FakePage:
+    def __init__(self, evaluate=None):  # noqa: ANN001
+        self.evaluate_impl = evaluate
+        self.websocket_handler = None
+
+    def set_default_timeout(self, _timeout):  # noqa: ANN001
+        pass
+
+    def route(self, _pattern, _handler):  # noqa: ANN001
+        pass
+
+    def route_web_socket(self, _pattern, handler):  # noqa: ANN001
+        self.websocket_handler = handler
+
+    def goto(self, _url, **_kwargs):  # noqa: ANN001
+        pass
+
+    def screenshot(self, path, **_kwargs):  # noqa: ANN001
+        Image.new("RGB", (16, 12), "navy").save(path)
+
+    def evaluate(self, script, *args):  # noqa: ANN001
+        if self.evaluate_impl is not None:
+            return self.evaluate_impl(script, *args)
+        return [] if args else {}
+
+
+def _fake_playwright(page):  # noqa: ANN001
+    state = SimpleNamespace(launch={}, context={}, stopped=False, browser_closed=False, context_closed=False)
+
+    class Context:
+        def clear_cookies(self):
+            pass
+
+        def clear_permissions(self):
+            pass
+
+        def new_page(self):
+            return page
+
+        def close(self):
+            state.context_closed = True
+
+    class Browser:
+        def new_context(self, **kwargs):  # noqa: ANN003
+            state.context = kwargs
+            return Context()
+
+        def close(self):
+            state.browser_closed = True
+
+    class Chromium:
+        def launch(self, **kwargs):  # noqa: ANN003
+            state.launch = kwargs
+            return Browser()
+
+    class Manager:
+        def start(self):
+            return SimpleNamespace(chromium=Chromium())
+
+        def stop(self):
+            state.stopped = True
+
+    return Manager(), state
+
+
+def test_capture_disables_javascript_websockets_and_webrtc(tmp_path, monkeypatch):
+    from rushes import cards
+
+    html = tmp_path / "page.html"
+    output = tmp_path / "capture.png"
+    html.write_text("<p>field note</p>")
+    page = _FakePage()
+    manager, state = _fake_playwright(page)
+    monkeypatch.setattr(
+        cards,
+        "importlib",
+        SimpleNamespace(import_module=lambda _name: SimpleNamespace(sync_playwright=lambda: manager)),
+    )
+
+    cards.capture_html(html, "field note", output)
+
+    assert state.context["java_script_enabled"] is False
+    assert "--disable-webrtc" in state.launch["args"]
+    assert "--enforce-webrtc-ip-permission-check" in state.launch["args"]
+    websocket = SimpleNamespace(closed=False)
+    websocket.close = lambda: setattr(websocket, "closed", True)
+    page.websocket_handler(websocket)
+    assert websocket.closed
+    assert state.context_closed and state.browser_closed and state.stopped
+
+
+def test_capture_deadline_kills_a_wedged_evaluate(tmp_path, monkeypatch):
+    from rushes import cards
+
+    html = tmp_path / "page.html"
+    output = tmp_path / "capture.png"
+    html.write_text("<p>field note</p>")
+    killed = threading.Event()
+
+    def wedge(_script, *_args):  # noqa: ANN001
+        killed.wait(1)
+        raise RuntimeError("driver was killed")
+
+    page = _FakePage(wedge)
+    manager, state = _fake_playwright(page)
+    monkeypatch.setattr(
+        cards,
+        "importlib",
+        SimpleNamespace(import_module=lambda _name: SimpleNamespace(sync_playwright=lambda: manager)),
+    )
+    kill_calls = []
+
+    def kill(*owners):  # noqa: ANN002
+        kill_calls.append(owners)
+        killed.set()
+
+    monkeypatch.setattr(cards, "_kill_playwright", kill)
+
+    with pytest.raises(TimeoutError, match="deadline"):
+        cards.capture_html(html, "field note", output, timeout_ms=25)
+
+    assert kill_calls and state.context_closed and state.browser_closed and state.stopped
+    assert not output.exists() and not output.with_suffix(".part.png").exists()
 
 
 def test_user_screenshot_is_copied_and_gets_word_timed_marker_boxes(tmp_path):

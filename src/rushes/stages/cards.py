@@ -83,7 +83,7 @@ def _source(source: dict, base: Path) -> dict:
     for key in ("html", "screenshot"):
         if item.get(key):
             path = Path(str(item[key])).expanduser()
-            item[key] = str((base / path).resolve() if not path.is_absolute() else path.resolve())
+            item[key] = str((base / path).absolute() if not path.is_absolute() else path.absolute())
     return item
 
 
@@ -113,9 +113,12 @@ def _inputs(ctx: Ctx) -> list[Path]:
             if not source.get(key):
                 continue
             path = Path(source[key])
-            local_files.append(path)
-            if key == "html" and path.parent.is_dir():
-                local_files.extend(sorted(item for item in path.parent.rglob("*") if item.is_file()))
+            if key == "html":
+                local_files.extend(C.local_page_files(path, lambda message: log(f"WARNING: cards: {message}")))
+            elif not path.name.startswith(".") and path.suffix.casefold() in C.LOCAL_PAGE_EXTENSIONS:
+                local_files.append(path)
+            else:
+                log("WARNING: cards: ignored supplied screenshot with a dotfile name or disallowed extension")
     template = resolve("source-card/clean")
     assets = sorted(p for p in template.rglob("*") if p.is_file())
     assets += sorted(p for p in RUNTIME_DIR.iterdir() if p.is_file())
