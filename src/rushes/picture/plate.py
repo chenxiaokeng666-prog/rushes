@@ -15,7 +15,6 @@ Arrays: float32 frames (H, W, C) in any one unit, alphas float (H, W) in [0, 1].
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Iterable
 
 import numpy as np
@@ -105,9 +104,10 @@ def clean_plate(frames: Iterable[np.ndarray], alphas: Iterable[np.ndarray], grow
     holes = np.stack([hole_mask(a, grow) for a in A])
     seen = (~holes).sum(0)
     need = 2 if len(F) >= 4 else 1
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns: never seen, filled below
-        med = np.nanmedian(np.where(holes[..., None], np.nan, F), axis=0)
+    # a pixel never seen keeps its own values (no all-NaN column, so no warning: stages overlap, ADR 0020, and the
+    # process-wide warning filters are never swapped); it is not valid below and is filled by push-pull
+    hide = holes & (seen > 0)[None]
+    med = np.nanmedian(np.where(hide[..., None], np.nan, F), axis=0)
     valid = seen >= need
     med = np.where(valid[..., None], med, 0.0).astype(np.float32)
     return push_pull(med, valid.astype(np.float32))

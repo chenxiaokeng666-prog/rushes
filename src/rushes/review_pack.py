@@ -41,11 +41,18 @@ from typing import Callable
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
 from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, canon, decision_key, digest, ms, rev_of  # noqa: F401
-from .timeline import _EPS, Piece, from_dicts, output_fps
+from .timeline import _EPS, Piece, from_dicts, master_offset_s, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "layout")
-PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "layout", "intro")
+PREFIX = {
+    "cuts": "cut",
+    "removed": "removed",
+    "trims": "trim",
+    "chapters": "chapter",
+    "captions": "caption",
+    "intro": "intro",
+}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
 
@@ -163,9 +170,11 @@ def pack(
     trims: list[dict] | None = None,
     moves: list[dict] | None = None,
     broll: list[dict] | None = None,
+    master: dict | None = None,
     layout: list[dict] | None = None,
 ) -> dict:
-    """The review pack of one edit (pure: no file access).
+    """The review pack of one edit (pure: no file access). ``master``: ``master.json`` (what the render joined in front of
+    the edit; every time in the pack is edit time, ``master_offset_s`` is what a player adds).
 
     ``cues``: caption cues in output time (``captions.json`` ``cues``, with source words ``w0``/``w1``, or
     ``caption_cues``); ``placement``: the placed boxes, one per cue; ``graphics``: ``graphics.json`` cues;
@@ -410,6 +419,23 @@ def pack(
         "graphics": gfx,
         "overlays": ovs,
     }
+    if intro := edl.get("intro"):
+        key = list(intro.get("key") or ["requested", "after_hook"])
+        out["intro"] = [
+            entry(
+                key,
+                [intro["place"], intro["frames"], intro["reason"]],
+                "take" if intro.get("at_take") is not None else "out",
+                place=str(intro["place"]),
+                requested=str(intro.get("requested", "after_hook")),
+                src=intro.get("at_take"),
+                out0=intro.get("at", 0.0),
+                hook_sid=intro.get("hook_sid"),
+                duration=float(intro["duration"]),
+                reason=str(intro["reason"]),
+                stale=False,
+            )
+        ]
     if moves:  # camera moves (work/moves.json): the same ids the moves stage gave them
         mv = []
         for m in moves:
@@ -529,6 +555,7 @@ def pack(
         "id_scheme": ID_SCHEME,
         "out_fps": fps,
         "runtime": _r(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)),
+        **({"master_offset_s": off} if (off := master_offset_s(edl, master)) else {}),
         "source_duration": _r(edl.get("source_duration") or 0.0),
         "counts": {k: len(v) for k, v in out.items()},
         **{k: [_order(e) for e in v] for k, v in out.items()},
@@ -745,6 +772,7 @@ def build(
         trims=(trims or {}).get("items") if trims else None,
         moves=(mvs or {}).get("moves") or None,
         broll=(brs or {}).get("spans") or None,
+        master=jload(run / "out" / "master.json") if (run / "out" / "master.json").exists() else None,
         layout=(lay or {}).get("appearances") or None,
     )
     sj = run / "out" / "shorts.json"

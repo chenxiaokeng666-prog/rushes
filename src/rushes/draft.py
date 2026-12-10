@@ -28,12 +28,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import overlays
 from .artifacts import read_artifact, write_artifact
-from .cache import RunLock
 from .contract import ERROR_KINDS, RushesError
 from .draft_held import DIR, HELD, draft_dir
 from .hardware import EncoderChoice
 from .media import count_frames, output_colour, probe, video_stream
-from .pipeline import Ctx, StageFailed, _edits_lock, _file_id, _run, load_state, state_path
+from .pipeline import Ctx, StageFailed, _edits_lock, _file_id, _run, load_state, run_lock, state_path
 from .profiles import Profile
 from .templates import FONTS_DIR
 from .util import jsave, log, now
@@ -243,8 +242,17 @@ def render_draft(dctx: Ctx) -> dict:
     captions last), at the draft size, encoded once with the draft encoder to ``work/draft/draft.mp4``."""
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
+    from .render.compose import edge_fades  # noqa: PLC0415
     from .render.moves_io import load_dissolves  # noqa: PLC0415
-    from .stages.render import RENDER_DIR, _bumpers, in_source_order, load_moves, window_path  # noqa: PLC0415
+    from .stages.render import (
+        RENDER_DIR,
+        _bumpers,
+        in_source_order,
+        lead_pad_frames,
+        load_moves,
+        tail_pad_frames,
+        window_path,
+    )  # noqa: PLC0415
     from .timeline import from_dicts, output_fps  # noqa: PLC0415
 
     ing = read_artifact(dctx.w("ingest.json"), "ingest")
@@ -255,15 +263,33 @@ def render_draft(dctx: Ctx) -> dict:
     colour = output_colour(video_stream(probe(ing["main"])))
     fps = output_fps(edl, ing)
     dst = dctx.outdir / VIDEO
-    fast = not overlays.load(dctx) and not redact_mod.load(dctx) and not _bumpers(dctx) and in_source_order(edl["pieces"])
+    fast = (
+        not overlays.load(dctx)
+        and not redact_mod.load(dctx)
+        and not _bumpers(dctx)
+        and not lead_pad_frames(edl, fps)
+        and not tail_pad_frames(edl, fps)
+        and in_source_order(edl["pieces"])
+    )
     try:
         if fast:
             pieces = from_dicts(edl["pieces"], fps)
             cam = bool(plan.get("pip") and ing.get("cam"))
             off = float(ing.get("offsets", {}).get("main", 0.0))
             fontsdir = dctx.p("brand_values.font_dir") or None
+            fades = edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"]))
             graph = fastpath.video_graph(
-                pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour, load_moves(dctx), load_dissolves(dctx)
+                pieces,
+                fps,
+                plan,
+                ass if burn else None,
+                fontsdir,
+                cam,
+                off,
+                colour,
+                load_moves(dctx),
+                load_dissolves(dctx),
+                fades,
             )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             frames = sum(p.frames for p in pieces if p.frames > 0)
@@ -320,7 +346,8 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
     timings: dict[str, float] = {}
     cpu: dict[str, float] = {}
     c0 = cpu_seconds()
-    with RunLock(ctx.outdir), _edits_lock(ctx):
+    # an interrupted _run's straggling threads keep the run locks until they end; edits.json is held shared throughout
+    with run_lock(ctx.outdir, sctx, dctx), _edits_lock(ctx):
         for stale in (VIDEO, RECORD):  # a failed draft leaves no older proxy (or its record) behind as if current
             (dctx.outdir / stale).unlink(missing_ok=True)
         t, c = time.perf_counter(), cpu_seconds()
@@ -329,7 +356,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
         if not ok:
             _raise_failed(ctx, ctx.failed)
         timings["shared"], cpu["shared"] = round(time.perf_counter() - t, 2), round(cpu_seconds() - c, 2)
-        with RunLock(dctx.outdir):
+        with run_lock(dctx.outdir, dctx):
             t = time.perf_counter()
             ctx.failed = "draft:seed"
             seed(sctx, dctx)

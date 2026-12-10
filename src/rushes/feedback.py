@@ -23,6 +23,7 @@ decision            reject                                               change
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``intro:``          ``profile["intro.place"] = "start"``                (not supported)
 ``layout:``         ``layout`` ``{t, hide}`` (the beat stays on the      ``move`` ``{out0, out1}`` (output s): the
                     screen)                                              veto plus a pin ``{t0, t1, layout: face}``
                                                                          in take time (the beat moves there)
@@ -55,6 +56,7 @@ SECTION["overlay"] = "overlays"
 SECTION["move"] = SECTION["cover"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["intro"] = "intro"
 SECTION["layout"] = "layout"
 CHANGE_FIELDS = {
     "cuts": (),
@@ -66,6 +68,7 @@ CHANGE_FIELDS = {
     "moves": ("params",),
     "sound": (),
     "broll": (),
+    "intro": (),
     "layout": ("move",),
 }
 ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place", "time", "move")
@@ -309,6 +312,10 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         prof[k] = v
         ed["profile"] = dict(sorted(prof.items()))
         return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": scope}], None
+    if sec == "intro":
+        ed.setdefault("profile", {})["intro.place"] = "start"
+        ed["profile"] = dict(sorted(ed["profile"].items()))
+        return [{"path": "profile.intro.place", "op": "set", "value": "start"}], None
     if sec == "broll":  # a veto in take time: the broll stage leaves out that insert's span anchored there
         if act != "reject":
             return [], "a B-roll span takes only approve or reject"

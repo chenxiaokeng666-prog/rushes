@@ -90,6 +90,14 @@ def _source(root: Path, run: Path, source: str) -> Path:
     raise NotThere("the take's source video is not under the serve root", "serve the folder that holds the take")
 
 
+def _master_offset(run: Path, edl: dict) -> float:
+    """Seconds the master (or draft) carries in front of the edit: a held lead-in picture or an intro clip."""
+    from ..timeline import master_offset_s
+
+    mj = run / "out" / "master.json"
+    return master_offset_s(edl, jload(mj) if mj.exists() else None)
+
+
 def before_after(root: Path, run: Path, stage: str, at: float, view: str, height: int, rerun: str) -> bytes:
     """PNG of the source frame (before) and ``stage``'s picture (after) at output time ``at``; ``view`` side / before /
     after. ``rerun`` is the command that makes the run's files (for fixes)."""
@@ -102,9 +110,9 @@ def before_after(root: Path, run: Path, stage: str, at: float, view: str, height
     t_src = piece["src0"] + (at - piece["out0"])
     fps = float(edl.get("out_fps") or edl.get("fps") or 30)
     if stage == "render":
-        after, t_after = _need(run, "out/master.mp4", "master", rerun), at
+        after, t_after = _need(run, "out/master.mp4", "master", rerun), at + _master_offset(run, edl)
     elif stage == "draft":
-        after, t_after = _need(run, "work/draft/draft.mp4", "draft", f"{rerun} --tier draft"), at
+        after, t_after = _need(run, "work/draft/draft.mp4", "draft", f"{rerun} --tier draft"), at + _master_offset(run, edl)
     else:
         after = _need(
             run,

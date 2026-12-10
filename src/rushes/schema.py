@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .hardware import ACCELS
+from .hardware import ACCELS, ENCODES
 
 if TYPE_CHECKING:
     from .engines import Port
@@ -27,6 +27,13 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "hardware": {
         "accel": (S, "Compute backend: auto picks the fastest working one per stage and falls back to CPU.", {"enum": ACCELS}),
+        "encode": (
+            S,
+            "Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this "
+            "machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/"
+            "SVT-AV1; a named one falls back to the CPU when its probe fails.",
+            {"enum": ENCODES},
+        ),
         "codec": (S, "Delivery video codec for the master.", {"enum": ["h264", "hevc", "av1"]}),
         "quality": (
             I,
@@ -36,6 +43,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_memory_gb": (
             F,
             "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
+            {"minimum": 0},
+        ),
+        "schedule": (
+            S,
+            "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent "
+            "stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and "
+            "RUSHES_SERIAL=1 also force serial.",
+            {"enum": ["dag", "serial"]},
+        ),
+        "parallel": (
+            I,
+            "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; "
+            "hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
             {"minimum": 0},
         ),
         "remote": (
@@ -99,6 +119,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),
+        "cam_as_main_when_alone": (
+            B,
+            "Use a file matched by ingest.cam as the main video when it is the take's only non-B-roll video. "
+            "Off by default so profiles that require gameplay or screen footage still fail when only a camera file exists.",
+            {},
+        ),
         "audio": (S, "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio.", {}),
         "audio_track": (
             [I, S],
@@ -206,6 +232,48 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause": (F, "Pauses longer than this (s) are tightened.", {"minimum": 0.1}),
         "pre_roll": (F, "Seconds kept before speech starts (breath).", {"minimum": 0}),
         "post_roll": (F, "Seconds kept after speech ends (beat).", {"minimum": 0}),
+        "lead_in": (
+            F,
+            "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before "
+            "the voice, never before the scene start; 0 starts on the first breath.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "tail": (
+            F,
+            "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, "
+            "never into speech the cut removes or past the source's end.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "lead_pad": (
+            B,
+            "Where the source has less room before the first word than lead_in, hold the first picture (silent) for the "
+            "rest of the lead-in, joined in front of the edit like an intro. false = fade the picture up instead (edge_fade).",
+            {},
+        ),
+        "key_pause": (
+            F,
+            "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this "
+            "long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+            {"minimum": 0},
+        ),
+        "key_post": (
+            F,
+            "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+            {"minimum": 0},
+        ),
+        "end_complete_within_s": (
+            F,
+            "The edit never ends on a sentence without terminal punctuation (the source stopped mid-sentence) when a complete "
+            "sentence ended within this many seconds before it: it ends there instead, plus the tail beat, and says so in "
+            "the review warnings. 0 = off.",
+            {"minimum": 0},
+        ),
+        "edge_fade": (
+            F,
+            "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this "
+            "long (s) instead; 0 = never fade.",
+            {"minimum": 0, "maximum": 5},
+        ),
         "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
@@ -961,6 +1029,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0, "maximum": 255},
         ),
     },
+    "intro": {
+        "place": (
+            S,
+            "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete "
+            "spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+            {"enum": ["start", "after_hook"]},
+        ),
+    },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),
         "height": (I, "Master height in pixels.", {"minimum": 16, "maximum": 4320}),
@@ -998,6 +1074,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
         "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
         "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
+        "min_tail_s": (
+            F,
+            "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
+            {"minimum": 0},
+        ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
         "min_crest": (

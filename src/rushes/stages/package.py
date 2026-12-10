@@ -1,4 +1,7 @@
-"""package: title, description, tags, chapters and upload metadata, derived from the passed master.
+"""package: title, description, tags, chapters and upload metadata, from the transcript, the plan and the EDL.
+
+It needs neither the master nor its gate, so it runs while the picture is made (ADR 0020); `rushes publish` still
+refuses a master that failed qa.
 
 Rules first (ADR 0002): the deterministic title is ``package.title``, else the plan topic or the best transcript
 phrase (``rushes.phrases``), else the take folder name only when it reads like a title, else "Untitled video";
@@ -18,7 +21,9 @@ from ..lint import lint_text, youtube_metadata
 from ..llm import ask_tiers, local_endpoint
 from ..phrases import NEUTRAL_TITLE, human_title, pick_phrase, proposal_problems, rules_title, sentence_case, tokens
 from ..pipeline import Ctx, StageFailed, stage
+from ..timeline import master_chapters, master_runtime
 from ..util import log, mmss, norm_words
+from .captions import output_words
 
 DOCTRINE = (
     "Write packaging for a video from its transcript. Titles: 5 variants (curiosity, result, search with the keyword "
@@ -98,14 +103,17 @@ def describe(template: str, lead: str, chapters: list[dict], links: dict, credit
 @stage(
     "package",
     reads=["package", "llm", "brand_values", "publish", "lint", "platforms", "thumbnails.max_words"],
-    inputs=["work/edl.json", "work/words_out.json", "work/plan.json", "out/qa.json"],
+    inputs=["work/edl.json", "work/words.json", "work/plan.json"],
     outputs=["out/meta.json"],
+    writes=["work/copy.json", "work/titles.json", "work/thumb_text.json", "out/description.txt"],
+    mem_gb=0.5,
     key_values=_key_values,
 )
 def package(ctx: Ctx) -> None:
     """Title variants (scored), description with chapters and links, tags, upload metadata with explicit privacy."""
     edl = read_artifact(ctx.w("edl.json"), "edl")
-    ow = read_artifact(ctx.w("words_out.json"), "words_out")
+    words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
+    ow = output_words(words, edl["pieces"], set(edl.get("trimmed_words") or []))  # captions' words_out, made here
     plan = read_artifact(ctx.w("plan.json"), "plan") if ctx.w("plan.json").exists() else {}
     P = ctx.profile.section("package")
     keywords = plan.get("keywords", [])
@@ -170,9 +178,10 @@ def package(ctx: Ctx) -> None:
     title_why = scored[0]["source"]
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
     B = ctx.profile.section("brand_values")
-    desc = describe(
-        P["description"], lead, edl.get("chapters", []), B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or []
-    )
+    # master time from the EDL's plan (work/edl.json master_offset_s / master_tail_s), never from out/master.json: under the
+    # DAG package can run beside render, and a previous run's master.json would be stale; qa checks the master against the plan
+    chapters = master_chapters(edl)
+    desc = describe(P["description"], lead, chapters, B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or [])
     proper = ctx.p("lint.proper") or {}
     for k, v in proper.items():
         title = re.sub(rf"\b{re.escape(k)}\b", v, title, flags=re.I)
@@ -243,8 +252,8 @@ def package(ctx: Ctx) -> None:
         "status": status,
         "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(ctx.p("publish.paid_placement"))},
         "playlist": ctx.p("publish.playlist") or None,
-        "chapters": edl.get("chapters", []),
-        "runtime": edl["runtime"],
+        "chapters": chapters,
+        "runtime": master_runtime(edl),
     }
     write_artifact(ctx.o("meta.json"), "meta", meta)
     ctx.o("description.txt").write_text(title + "\n\n" + desc + "\n")

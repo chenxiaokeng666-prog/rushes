@@ -12,6 +12,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
+    "test:mock": "node mock/profile-builder.test.mjs",
     "mock": "node mock/server.mjs",
     "e2e": "playwright test",
     "licence-check": "node ../scripts/licence_check_js.mjs"

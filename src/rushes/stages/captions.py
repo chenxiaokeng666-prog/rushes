@@ -36,7 +36,7 @@ from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..render.camera import moved_box
 from ..render.moves_io import load_segments, moves_input
-from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
+from ..timeline import from_dicts, master_offset_s, output_fps, to_take, words_in_pieces
 from ..util import log
 from .broll import broll_input, load_spans
 from .layout import layout_input
@@ -791,6 +791,12 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
     reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
+    needs=[
+        *("work/edl.json", "work/words.json", "work/ingest.json", "work/analysis.json", "work/moves.json", "work/broll.json"),
+        *("work/layout.json", "work/overlays/*.json"),
+    ],
+    writes=["work/captions.json", "work/edits_captions.json", "out/captions.srt", "out/captions.vtt"],
+    mem_gb=0.5,
 )
 def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""
@@ -845,6 +851,9 @@ def captions(ctx: Ctx) -> None:
                 text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])),
             )
         )
+    off_ms = round(master_offset_s(edl) * 1000)
+    if off_ms:  # the master starts with a held lead-in picture: external cue files are in master time
+        plain.shift(ms=off_ms)
     if C["srt"]:
         plain.save(str(ctx.o("captions.srt")))
     if C["vtt"]:
