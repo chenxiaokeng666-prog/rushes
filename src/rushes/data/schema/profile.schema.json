@@ -935,7 +935,7 @@
    "properties": {
     "enabled": {
      "type": "boolean",
-     "description": "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
+     "description": "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
     },
     "style": {
      "type": "string",
@@ -990,6 +990,10 @@
     "chapter_cards": {
      "type": "boolean",
      "description": "Show a chapter card at each chapter after the first."
+    },
+    "subscribe": {
+     "type": "boolean",
+     "description": "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics."
     },
     "end_card": {
      "type": "object",

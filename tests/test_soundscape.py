@@ -17,6 +17,14 @@ from rushes.audio.dsp import STEP_S, momentary
 SR = 48000
 
 
+def test_subscribe_graphic_never_becomes_an_sfx_candidate():
+    graphics = [
+        {"id": "gfx-000-subscribe", "kind": "subscribe", "out0": 20.0},
+        {"id": "gfx-001-lower-third", "kind": "lower-third", "out0": 30.0},
+    ]
+    assert ss.sfx_candidates(graphics, [], [], "subtle") == [{"kind": "graphic", "t": 30.0, "ref": "gfx-001-lower-third"}]
+
+
 @pytest.fixture(scope="module")
 def pack(tmp_path_factory):
     return soundpack.materialise(tmp_path_factory.mktemp("sound"))

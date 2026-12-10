@@ -601,6 +601,8 @@ def sfx_candidates(graphics: list[dict], transitions: list[dict], moves: list[di
     kinds = SFX_STYLES.get(style, {}).get("kinds", {})
     ev = []
     for g in graphics:
+        if g.get("kind") == "subscribe":  # the on-screen cursor supplies the click visually; this cue is always silent
+            continue
         ev.append({"kind": "graphic", "t": float(g["out0"]), "ref": str(g.get("id", ""))})
     for o in transitions:
         ev.append({"kind": "transition", "t": float(o["out0"]), "ref": str(o.get("id", ""))})

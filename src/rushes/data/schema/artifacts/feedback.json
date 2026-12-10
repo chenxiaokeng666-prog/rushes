@@ -72,6 +72,11 @@
             ],
             "description": "change: a graphic's placement, tried first"
           },
+          "time": {
+            "type": "number",
+            "minimum": 0,
+            "description": "change: move a graphic to this output time in seconds"
+          },
           "note": {
             "type": "string",
             "description": "why (kept, not applied)"

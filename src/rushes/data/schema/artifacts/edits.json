@@ -258,6 +258,11 @@
               "center"
             ]
           },
+          "time": {
+            "type": "number",
+            "minimum": 0,
+            "description": "move the graphic to this output time in seconds while keeping its original decision anchor"
+          },
           "hide": {
             "type": "boolean"
           }
@@ -267,7 +272,7 @@
         ],
         "additionalProperties": false
       },
-      "description": "graphic overrides, matched by kind and the graphics stage's anchor (sid with k, t to the millisecond, or end): params merged into the card's, hold in seconds, place tried first, hide skips the card"
+      "description": "graphic overrides, matched by kind and the graphics stage's anchor (sid with k, t to the millisecond, or end): params merged into the card's, hold in seconds, place tried first, time moves it in output seconds, hide skips the card"
     },
     "profile": {
       "type": "object",

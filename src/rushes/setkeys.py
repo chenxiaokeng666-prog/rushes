@@ -99,6 +99,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "graphics.enabled",
         "graphics.link_cards",
         "graphics.chapter_cards",
+        "graphics.subscribe",
         "graphics.min_gap",
         "graphics.hold",
         # camera overlay

@@ -94,6 +94,7 @@ def make_graphics(words, sents, pieces, out_fps, specs):
                 "box": dict(BOX),
                 "clip": f"work/graphics/gfx-{i:03d}-{kind}.mov",
                 "anchor": anchor,
+                "reason": "placed after value landed",
             }
         )
     return out
@@ -793,6 +794,7 @@ def test_build_writes_draft_review_from_work_files(tmp_path):
     }
     assert [o["owner"] for o in doc["overlays"]] == ["camoverlay"]  # graphics come from graphics.json, once
     assert {g["ref"] for g in doc["graphics"]} == {"gfx-000-link-card", "gfx-001-lower-third"}
+    assert {g["reason"] for g in doc["graphics"]} == {"placed after value landed"}
     assert doc["missing"] == [] and doc["warnings"] == [] and doc["links"] == {"draft": None, "review": None}
     assert not any(x["stale"] for k in KINDS for x in doc[k])
     text = md.read_text()
