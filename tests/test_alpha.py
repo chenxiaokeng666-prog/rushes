@@ -226,3 +226,19 @@ def test_mattepost_near_fill_stays_within_its_tolerance(clip, s, px, levels, see
     for a, y in zip(noisy, lumas):
         e, g = exact.push(a, y), near.push(a, y)
         assert np.abs(e.astype(np.int32) - g.astype(np.int32)).max() <= 2 * levels + 1
+
+
+@settings(deadline=None, max_examples=200)
+@given(st.integers(0, 65535 - 4), st.integers(0, 4))
+def test_mattepost_near_fill_takes_every_span_of_at_most_near_levels(lo, span):
+    """The near-fill test runs on the 16-bit grid: an exact span of ``near`` levels (e.g. 253-257) is always filled,
+    whatever float32 rounding does to the difference, and one more level never is."""
+    from rushes.picture.alpha import MattePost
+
+    p = MattePost((32, 32), (8, 8), 2, 1e-3, 0.6, 0.0, tile=16, near=4 / 65535)
+    mn = np.full((8, 8), np.float32(lo) / np.float32(65535), np.float32)
+    mx = np.full((8, 8), np.float32(lo + span) / np.float32(65535), np.float32)
+    assert all(v is not None for v in p._flat(mn, mx).values())
+    if lo + 5 <= 65535:
+        mx5 = np.full((8, 8), np.float32(lo + 5) / np.float32(65535), np.float32)
+        assert all(v is None for v in p._flat(mn, mx5).values())

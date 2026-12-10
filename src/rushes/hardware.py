@@ -570,7 +570,11 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     When a GPU backend is asked for, the session must really run on one of its providers: onnxruntime silently builds a
     CPU session when the provider is not compiled in or its libraries (CUDA, cuDNN) fail to load, and that is raised
     as ``EngineError("unavailable")`` so the engine falls back to its next backend explicitly, with the fallback
-    recorded, instead of reporting a CPU run as a GPU one."""
+    recorded, instead of reporting a CPU run as a GPU one. A GPU session is also built with CPU fallback of graph nodes
+    disabled (``session.disable_cpu_ep_fallback``): onnxruntime can list the GPU provider first and still place nodes
+    it does not support there, or the whole graph, on the CPU. ``RUSHES_ORT_CPU_NODES=1`` accepts such a partial
+    placement (the GPU provider must still come first)."""
+    import os  # noqa: PLC0415
     import onnxruntime as ort  # noqa: PLC0415 - optional extra
 
     opts = ort.SessionOptions()
@@ -584,7 +588,22 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     names = ort_provider_names(providers, ort.get_available_providers())
     gpu = [n for n in names if n != "CPUExecutionProvider"]
     wanted = [b for b in providers if model_backend(b) != "cpu" and b != "CPUExecutionProvider"]
-    sess = ort.InferenceSession(str(model), sess_options=opts, providers=names)
+    strict = bool(wanted) and gpu and os.environ.get("RUSHES_ORT_CPU_NODES", "") not in ("1", "true", "yes")
+    if strict:
+        opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    try:
+        sess = ort.InferenceSession(str(model), sess_options=opts, providers=names)
+    except Exception as e:
+        if not strict:
+            raise
+        from .engines.ports import EngineError  # noqa: PLC0415 - engines import hardware
+
+        raise EngineError(
+            "unavailable",
+            f"onnxruntime cannot run all of {model.name} on {', '.join(gpu)}: {str(e).strip()[:300]}",
+            fix='install a GPU runtime that supports every operator of the model, set hardware.accel = "cpu", or '
+            "set RUSHES_ORT_CPU_NODES=1 to accept the nodes the GPU provider cannot run on the CPU",
+        ) from None
     if wanted:
         active = list(sess.get_providers() or [])
         if not active or active[0] not in gpu:

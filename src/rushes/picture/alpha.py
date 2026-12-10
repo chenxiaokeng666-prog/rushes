@@ -252,6 +252,7 @@ class MattePost:
         self.halo_t = _MOTION_BLUR // 2
         self.pool = pool
         self.near = float(near)  # a tile whose values span at most this is filled with their 16-bit midpoint
+        self._near_lv = float(np.rint(self.near * 65535.0)) + 1e-2 if self.near > 0 else 0.0  # on the 16-bit grid
         self.chunks = int(chunks) or (getattr(pool, "_max_workers", 1) * 2 if pool is not None else 1)
         self.tile = T = max(16, int(tile), self.rad, self.halo_t)  # a feather halo reaches the next tiles only
         H, W = self.hi
@@ -301,9 +302,17 @@ class MattePost:
         """Per tile, the constant ``c`` its guided result is clamped to (min3 == max3 == c over its taps), else None."""
         lo_min = _window_reduce(np.minimum, mn, self._rwin, self._cwin, np.inf)
         hi_max = _window_reduce(np.maximum, mx, self._rwin, self._cwin, -np.inf)
-        same = (hi_max - lo_min) <= self.near
+        same = self._within(lo_min, hi_max)
         c = self._mid(lo_min, hi_max)
         return {(i, j): (float(c[i, j]) if same[i, j] else None) for i in range(len(self.ys)) for j in range(len(self.xs))}
+
+    def _within(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+        """Whether a span is filled: one value (exact mode), or at most ``near`` 16-bit levels, compared in levels with
+        a 0.01-level tolerance (an exact span of ``near`` levels can round above ``near`` as a float32 difference)."""
+        lo, hi = np.asarray(lo), np.asarray(hi)
+        if self.near <= 0:
+            return lo == hi
+        return (hi.astype(np.float64) - lo.astype(np.float64)) * 65535.0 <= self._near_lv
 
     def _mid(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
         """The value a near-constant tile is filled with: the range's midpoint on the 16-bit grid (exactly ``lo`` when the
@@ -441,7 +450,8 @@ class MattePost:
             v = np.where(mask, ot, ot[:, :1, :1])  # the padding takes the tile's first pixel, always inside
             v0, v1 = v.min(axis=(1, 2)), v.max(axis=(1, 2))
             mid = self._mid(v0, v1)
-            res = [float(m) if (y - x) <= self.near else None for x, y, m in zip(v0.tolist(), v1.tolist(), mid.tolist())]
+            ok = self._within(v0, v1).tolist()
+            res = [float(m) if k else None for k, m in zip(ok, mid.tolist())]
             return res, (s1 - s0, k1_ - k0_), (time.perf_counter() - s1, time.thread_time() - k1_)
 
         for chunk_res in self._chunked(lambda c: (c, stage1(c)), todo):

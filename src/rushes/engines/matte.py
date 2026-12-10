@@ -859,11 +859,24 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
 
 # ------------------------------------------------------------------------------------------------- fake
+def _noisy_disc(disc: Infer) -> Infer:
+    """``disc`` plus 0-3 16-bit levels of deterministic noise per frame (in call order), toward the inside: model
+    noise on a solid background and subject, like BiRefNet's."""
+    count = itertools.count()
+
+    def infer(rgb: np.ndarray) -> np.ndarray:
+        a = disc(rgb)
+        noise = np.random.default_rng(next(count)).integers(0, 4, a.shape) / 65535.0
+        return np.where(a > 0.5, a - noise, a + noise).astype(np.float32)
+
+    return infer
+
+
 def fake_engine(pattern: str = "disc", *, id: str = "matte/fake") -> FnEngine:  # noqa: A002
     """A weightless range engine for tests: ``disc`` (an ellipse in the middle of every frame), ``flicker`` (the
-    ellipse with 5 % of its pixels flipped on every other frame) or ``luma`` (alpha = the frame's luma, so a frame's
-    value tells which source frame it came from). Not registered: tests call ``MATTE.register``."""
-    if pattern not in ("disc", "flicker", "luma"):
+    ellipse with 5 % of its pixels flipped on every other frame), ``noisy`` (the ellipse with 0-3 levels of model
+    noise) or ``luma`` (alpha = the frame's luma, so a frame's value tells which source frame it came from). Not registered: tests call ``MATTE.register``."""
+    if pattern not in ("disc", "flicker", "luma", "noisy"):
         raise ValueError(f"unknown fake pattern {pattern!r}")
 
     def run(req: MatteReq, ctx: EngineCtx) -> MatteRes:
@@ -880,6 +893,9 @@ def fake_engine(pattern: str = "disc", *, id: str = "matte/fake") -> FnEngine:  
                 flip = np.random.default_rng(req.f0 + i).random(a.shape) < 0.05
                 a = np.where(flip, 1 - a, a)
             return a
+
+        if pattern == "noisy":
+            return run_matte(req, ctx, _noisy_disc(infer), work_width=160)
 
         return run_matte(req, ctx, infer, work_width=160)
 

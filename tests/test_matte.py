@@ -796,36 +796,54 @@ def _old_run_matte(req, infer, work_width, strength, q16=False):
 
 
 @ffmpeg_only
-@pytest.mark.parametrize("pattern", ["disc", "luma"])
+@pytest.mark.parametrize("pattern", ["disc", "luma", "noisy"])
 def test_fast_run_matte_matches_the_old_path(tmp_path, monkeypatch, pattern):
-    """The pipelined, tiled `run_matte` against the old whole-frame loop on a synthetic clip. The one deliberate change
-    is the low-resolution alpha on the 16-bit grid (as it crosses the wire to and from a remote worker), which moves an
-    output sample by at most 10 16-bit levels (1.5e-4; the guided filter amplifies a 7.6e-6 step by at most
-    1 + 1 / (2 sqrt(eps)) = 16.8); the tiled post-processing adds at most 1 level, and its near-constant fill
-    (`FILL_NEAR`, 4 levels) at most 2 x 4 + 1 by its own bound (on these clips it adds nothing)."""
+    """The pipelined, tiled `run_matte` against the old whole-frame loop on a synthetic clip. Two deliberate changes:
+    the low-resolution alpha on the 16-bit grid (as it crosses the wire to and from a remote worker) moves an output
+    sample by at most 10 16-bit levels (1.5e-4; the guided filter amplifies a 7.6e-6 step by at most
+    1 + 1 / (2 sqrt(eps)) = 16.8), and the near-constant fill (`FILL_NEAR`, 4 levels) by at most 2 x 4 + 1; the tiled
+    post-processing adds at most 1 level. ``noisy`` (a disc with 0-3 levels of model noise, like BiRefNet's) makes the
+    near fill happen, so the whole bound, 19 levels, is checked end to end."""
+    import re
+
     from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
     from rushes.engines.matte import luma
 
     monkeypatch.setenv("RUSHES_MATTE_THREADS", "3")
     clip = tmp_path / "c.mp4"
     _ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-t", 1, "-c:v", "libx264", "-preset", "ultrafast", clip)
     req = MatteReq(clip, 2, 26, FPS)
-    res = fake_engine(pattern).fn(req, EngineCtx("cpu", tmp_path, {"temporal": 0.6}, lambda s: None))
-    got = list(read_alpha(res.alpha, raw=True))
+
+    def run(sub: str) -> tuple[list, float]:
+        logs: list[str] = []
+        res = fake_engine(pattern).fn(req, EngineCtx("cpu", tmp_path / sub, {"temporal": 0.6}, logs.append))
+        pct = [float(m.group(1)) for s in logs for m in [re.search(r"(\d+) % of tiles computed", s)] if m]
+        return list(read_alpha(res.alpha, raw=True)), pct[0]
+
+    (tmp_path / "a").mkdir()
+    got, pct = run("a")
 
     def disc(rgb):
         h, w = rgb.shape[:2]
         yy, xx = np.mgrid[0:h, 0:w]
         return ((((xx - w / 2) / (0.2 * w)) ** 2 + ((yy - h / 2) / (0.4 * h)) ** 2) <= 1).astype(np.float32)
 
-    infer = luma if pattern == "luma" else disc
+    infer = {"luma": luma, "disc": disc, "noisy": mt._noisy_disc(disc)}[pattern]
     old = _old_run_matte(req, infer, 160, 0.6)
+    if pattern == "noisy":
+        infer = mt._noisy_disc(disc)
     q16 = _old_run_matte(req, infer, 160, 0.6, q16=True)
     assert len(got) == len(old) == 24
+    bound, qbound = (19, 9) if pattern == "noisy" else (10, 1)
     for g, o, q in zip(got, old, q16):
-        d = np.abs(g.astype(np.int32) - o.astype(np.int32))
-        assert d.max() <= 10, d.max()
-        assert np.abs(g.astype(np.int32) - q.astype(np.int32)).max() <= 1
+        assert np.abs(g.astype(np.int32) - o.astype(np.int32)).max() <= bound
+        assert np.abs(g.astype(np.int32) - q.astype(np.int32)).max() <= qbound
+    if pattern == "noisy":  # the near fill really happened: without it, more tiles are computed
+        monkeypatch.setattr(mt, "FILL_NEAR", 0.0)
+        (tmp_path / "b").mkdir()
+        _, exact_pct = run("b")
+        assert pct < exact_pct, (pct, exact_pct)
 
 
 @pytest.mark.parametrize(

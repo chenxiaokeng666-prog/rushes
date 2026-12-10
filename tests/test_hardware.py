@@ -143,6 +143,9 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     class Opts:
         enable_cpu_mem_arena = True
 
+        def add_session_config_entry(self, k, v):
+            pass
+
     class Sess:
         def __init__(self, path, sess_options=None, providers=None):
             seen.update(path=path, arena=sess_options.enable_cpu_mem_arena, providers=providers)
@@ -167,14 +170,25 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
-def _fake_ort(monkeypatch, available: list[str], active: list[str] | None):
-    """A fake onnxruntime whose sessions report ``active`` providers (None: whatever was requested)."""
+def _fake_ort(monkeypatch, available: list[str], active: list[str] | None, raises: str = ""):
+    """A fake onnxruntime whose sessions report ``active`` providers (None: whatever was requested); ``raises``: the
+    error session creation fails with when CPU fallback is disabled. Returns the options of the last session."""
+    last = {}
 
     class Opts:
         enable_cpu_mem_arena = True
 
+        def __init__(self):
+            self.config = {}
+            last["opts"] = self
+
+        def add_session_config_entry(self, k, v):
+            self.config[k] = v
+
     class Sess:
         def __init__(self, path, sess_options=None, providers=None):
+            if raises and sess_options.config.get("session.disable_cpu_ep_fallback") == "1":
+                raise RuntimeError(raises)
             self.providers = list(providers or [])
 
         def get_providers(self):
@@ -182,6 +196,7 @@ def _fake_ort(monkeypatch, available: list[str], active: list[str] | None):
 
     fake = types.SimpleNamespace(SessionOptions=Opts, InferenceSession=Sess, get_available_providers=lambda: available)
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    return last
 
 
 def test_ort_session_silent_cpu_fallback_is_unavailable(monkeypatch, tmp_path):
@@ -474,3 +489,25 @@ def test_cgroup_v1_reads_the_process_memory_path(tmp_path):
     proc.write_text("7:memory:/user/job\n3:cpu:/user/job\n")
     gb, where = hardware.cgroup_limit_gb(str(proc), str(root))
     assert gb == pytest.approx(5.0) and where.endswith("memory/user/job/memory.limit_in_bytes")
+
+
+def test_ort_session_on_a_gpu_disables_cpu_fallback_of_graph_nodes(monkeypatch, tmp_path):
+    """CUDA can be listed first while onnxruntime places some nodes, or the whole graph, on the CPU: a GPU session is
+    built with CPU fallback disabled, so a partial placement fails loudly as ``unavailable``; a CPU session is not."""
+    monkeypatch.delenv("RUSHES_ORT_CPU_NODES", raising=False)
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    assert last["opts"].config.get("session.disable_cpu_ep_fallback") == "1"
+    hardware.ort_session(tmp_path / "m.onnx", ["cpu"])
+    assert "session.disable_cpu_ep_fallback" not in last["opts"].config
+
+    msg = "This session contains graph nodes that are assigned to the default CPU EP, but fallback is disabled"
+    _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None, raises=msg)
+    with pytest.raises(EngineError) as e:
+        hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    assert e.value.kind == "unavailable" and "CPU" in str(e.value) and "RUSHES_ORT_CPU_NODES" in (e.value.fix or "")
+
+    monkeypatch.setenv("RUSHES_ORT_CPU_NODES", "1")  # the owner accepts a partial GPU placement
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None, raises=msg)
+    assert hardware.ort_session(tmp_path / "m.onnx", ["cuda"]).get_providers()[0] == "CUDAExecutionProvider"
+    assert "session.disable_cpu_ep_fallback" not in last["opts"].config
