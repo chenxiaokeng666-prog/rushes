@@ -46,6 +46,7 @@ Alternatives:
 | `cut.tail` | `0.7` | Quiet after the last word: the tail beat. Never into cut speech, never past the source's end. |
 | `cut.key_pause` | `1.1` | After a key point a pause up to this long stays whole (keep it at or under `qa.max_pause`). |
 | `cut.key_post` | `0.65` | A longer pause after a key point is tightened to this much quiet after the word. |
+| `cut.end_complete_within_s` | `15` | The edit never ends on a sentence with no terminal punctuation (the recording stopped mid-sentence) when a complete sentence ended within this many seconds before it: it ends there, plus the tail beat, with the review warning "ending trimmed to the last complete sentence: the source ends mid-sentence". `edits.json` `keep` overrides it; with no complete sentence in reach nothing changes and `edges_clean` judges the end. `0` = off. |
 | `cut.edge_fade` | `0.4` | Where the source has less room than `lead_in` or `tail`, the picture fades up from / down to black over this long instead (`edl.json` `fade_in_s`, `fade_out_s`); `0` = never. |
 | `cut.min_piece` | `0.6` | No kept piece shorter than this; shorter ones merge into a neighbour. |
 | `cut.fade_ms` | `30` | Audio fade at every cut, in ms. Applied by `audio`. |

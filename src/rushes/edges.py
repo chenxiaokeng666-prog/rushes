@@ -160,6 +160,37 @@ def edge_fragments(
     return out
 
 
+def _complete(word: str) -> bool:
+    """A sentence ends complete on . ? ! (not an ellipsis: the recogniser writes "..." where the voice just stops)."""
+    w = word.rstrip().rstrip("\"')]”’")
+    return w.endswith((".", "?", "!")) and not w.endswith(("...", "…"))
+
+
+def incomplete_ending(
+    sents: list[dict],
+    words: list[dict],
+    *,
+    within: float,
+    keep: set[int] | frozenset[int] = frozenset(),
+    cut: set[int] | frozenset[int] = frozenset(),
+) -> list[int]:
+    """Ids of the trailing kept sentences to drop so the edit ends on a complete sentence. The last kept sentence is
+    incomplete when its last word has no terminal punctuation (or only an ellipsis); if an earlier kept sentence with
+    terminal punctuation ends within ``within`` seconds of the last word, everything after it goes. With none in reach
+    (or ``within`` 0, or a trailing sentence named in ``keep``) nothing changes and ``edges_clean`` judges the ending."""
+    live = [s for s in sents if s["id"] not in cut]
+    if within <= 0 or not live or _complete(words[live[-1]["w1"]]["w"]):
+        return []
+    end_t = words[live[-1]["w1"]]["t1"]
+    for k in range(len(live) - 2, -1, -1):
+        if _complete(words[live[k]["w1"]]["w"]):
+            if end_t - words[live[k]["w1"]]["t1"] > within:
+                return []
+            tail = [s["id"] for s in live[k + 1 :]]
+            return [] if any(i in keep for i in tail) else tail
+    return []
+
+
 def split_open_tail(
     sents: list[dict], words: list[dict], end_t: float, tol: float = EDGE_TOL, min_gap: float = 0.5, min_left: int = 3
 ) -> list[dict]:

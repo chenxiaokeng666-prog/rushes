@@ -216,6 +216,13 @@ SPEC: dict[str, dict[str, tuple]] = {
             "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
             {"minimum": 0},
         ),
+        "end_complete_within_s": (
+            F,
+            "The edit never ends on a sentence without terminal punctuation (the source stopped mid-sentence) when a complete "
+            "sentence ended within this many seconds before it: it ends there instead, plus the tail beat, and says so in "
+            "the review warnings. 0 = off.",
+            {"minimum": 0},
+        ),
         "edge_fade": (
             F,
             "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this "

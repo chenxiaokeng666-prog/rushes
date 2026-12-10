@@ -34,6 +34,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "cut.tail",
         "cut.key_pause",
         "cut.key_post",
+        "cut.end_complete_within_s",
         "cut.edge_fade",
         "cut.min_piece",
         "cut.fade_ms",

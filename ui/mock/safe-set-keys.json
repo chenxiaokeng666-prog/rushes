@@ -54,6 +54,7 @@
  "captions.style",
  "captions.vtt",
  "cut.edge_fade",
+ "cut.end_complete_within_s",
  "cut.engine",
  "cut.fade_ms",
  "cut.key_pause",

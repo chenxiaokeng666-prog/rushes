@@ -545,6 +545,18 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
                 f"keep it with edits.json keep: [{sid}]"
             )
             cut.add(sid)
+    if eng == "words":  # never end mid-sentence when a complete sentence is in reach
+        trimmed = edgelib.incomplete_ending(
+            sents, words, within=float(ctx.p("cut.end_complete_within_s", 0)), keep=keep_ids, cut=cut
+        )
+        if trimmed:
+            last = next(x for x in sents if x["id"] == trimmed[-1])
+            warn_edges.append(
+                "ending trimmed to the last complete sentence: the source ends mid-sentence "
+                f"(dropped sentence{'s' if len(trimmed) > 1 else ''} {', '.join(map(str, trimmed))}, ending {last['text'][-40:]!r}); "
+                f"keep {'them' if len(trimmed) > 1 else 'it'} with edits.json keep: [{', '.join(map(str, trimmed))}]"
+            )
+            cut.update(trimmed)
     if env is not None:
         drop, review = edgelib.silent_sentences(words, sents, env, floor)
         for sid in drop:  # no sound at all under words nothing aligned: the recogniser made them up (flag no_voice)

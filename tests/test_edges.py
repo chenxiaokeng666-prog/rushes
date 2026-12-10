@@ -851,3 +851,89 @@ def test_draft_and_full_agree_on_master_time_cues_chapters_and_runtime(fps, pad,
     assert master_chapters(edl, full) == master_chapters(edl, draft) == master_chapters(edl, None)
     if n == 0:
         assert master_chapters(edl, None) == edl["chapters"] and master_runtime(edl) == pytest.approx(runtime, abs=1e-3)
+
+
+# ------------------------------------------------------------------ the edit ends on a complete sentence (coordinator rule)
+
+# the NASA head excerpt's last four sentences (words.json timings): the source stops mid-sentence
+NASA_END = [
+    ("and", 52.2, 52.4), ("we", 52.5, 52.6), ("are", 52.7, 52.9), ("seeing", 53.0, 53.4), ("the", 53.5, 53.6),
+    ("impacts", 53.7, 54.2), ("of", 54.3, 54.4), ("those.", 54.5, 54.78),
+    ("We're", 54.9, 55.2), ("seeing", 55.3, 55.6), ("those", 55.7, 55.9), ("impacts", 56.0, 56.3), ("in", 56.4, 56.46),
+    ("heat", 57.0, 57.3), ("waves,", 57.4, 57.8), ("in", 57.9, 58.0), ("intense", 58.1, 58.5), ("rainfall,", 58.6, 59.2),
+    ("in", 59.3, 59.4), ("sea...", 59.5, 59.98),
+]  # fmt: skip
+
+
+def _ends(words, **kw):
+    sents = sentences_from_words(words, end_t=kw.pop("end_t", None))
+    return sents, edges.incomplete_ending(sents, words, **kw)
+
+
+def test_ending_trims_to_the_last_complete_sentence_nasa():
+    words = words_of(NASA_END)
+    sents, drop = _ends(words, within=15.0)
+    texts = [" ".join(words[i]["w"] for i in range(s["w0"], s["w1"] + 1)) for s in sents]
+    assert texts[0].endswith("of those.")
+    assert drop == [s["id"] for s in sents[1:]] and len(drop) >= 1
+
+
+def test_ending_unchanged_when_no_complete_sentence_within_the_window():
+    words = words_of(NASA_END)
+    assert _ends(words, within=2.0)[1] == []  # "those." ended 5 s before the last word
+    assert _ends(words, within=0)[1] == []  # off
+    done = words_of([("All", 1.0, 1.2), ("done.", 1.3, 1.8)])
+    assert _ends(done, within=15.0)[1] == []  # already complete
+    only = words_of([("seeing", 1.0, 1.4), ("those", 1.5, 1.8), ("impacts", 1.9, 2.3), ("in", 2.4, 2.5)])
+    assert _ends(only, within=15.0)[1] == []  # nothing complete to end on
+
+
+def test_ending_respects_keep_and_cut():
+    words = words_of(NASA_END)
+    sents = sentences_from_words(words)
+    assert edges.incomplete_ending(sents, words, within=15.0, keep={sents[-1]["id"]}) == []
+    assert edges.incomplete_ending(sents, words, within=15.0, cut={sents[-1]["id"]}) != [] or len(sents) == 2
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.integers(1, 4), st.integers(1, 4), st.floats(0.0, 20.0), st.booleans())
+def test_ending_property_never_leaves_an_incomplete_last_sentence_when_a_complete_one_is_in_reach(
+    n_done, n_frag, within, tail_dots
+):
+    spec, t = [], 1.0
+    for i in range(n_done):
+        spec += [(f"w{i}a", t, t + 0.3), (f"w{i}b.", t + 0.4, t + 0.7)]
+        t += 2.0
+    for i in range(n_frag):
+        spec += [(f"f{i}a", t, t + 0.3), (f"f{i}b..." if tail_dots and i == n_frag - 1 else f"f{i}b", t + 0.4, t + 0.7)]
+        t += 0.45  # fragments run on: no pause that would split them
+    words = words_of(spec)
+    sents = sentences_from_words(words)
+    drop = edges.incomplete_ending(sents, words, within=within)
+    kept = [s for s in sents if s["id"] not in drop]
+    last_done_t1 = max(
+        words[s["w1"]]["t1"] for s in sents if words[s["w1"]]["w"].endswith(".") and not words[s["w1"]]["w"].endswith("...")
+    )
+    end_t1 = words[sents[-1]["w1"]]["t1"]
+    complete = not words[sents[-1]["w1"]]["w"].rstrip().endswith(("...", "…")) and words[sents[-1]["w1"]]["w"].endswith(
+        (".", "?", "!")
+    )
+    if complete or end_t1 - last_done_t1 > within:
+        assert drop == [] and kept == sents
+    else:
+        assert drop and words[kept[-1]["w1"]]["w"].endswith(".") and all(d > kept[-1]["id"] for d in drop)
+        assert kept == sents[: len(kept)]  # only a trailing run is ever dropped
+
+
+def test_cut_ends_on_the_last_complete_sentence_and_records_a_review(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    spec = [("Hello", 2.0, 2.4), ("there", 2.5, 2.9), ("everyone.", 3.0, 3.6),
+            ("Here", 5.0, 5.3), ("is", 5.4, 5.5), ("the", 5.6, 5.7), ("second", 5.8, 6.2), ("point", 6.3, 6.9)]  # fmt: skip
+    ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 6.9)], 12.0)
+    edl = build_edl(ctx)
+    assert edl["kept_sentences"] == [0] and edl["tail_s"] >= 0.45
+    assert any("ending trimmed to the last complete sentence" in w and "mid-sentence" in w for w in edl["warnings"])
+    (tmp_path / "b").mkdir()
+    ctx2 = _cut_ctx(tmp_path / "b", spec, [(2.0, 3.6), (5.0, 6.9)], 12.0, edits={"keep": [1]})
+    assert 1 in build_edl(ctx2)["kept_sentences"]
