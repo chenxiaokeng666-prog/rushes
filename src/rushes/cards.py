@@ -6,19 +6,23 @@ timing, marker and review decisions can be tested without a browser or network.
 
 from __future__ import annotations
 
+import base64
 import hashlib
-import importlib
+import importlib.metadata
 import ipaddress
 import json
 import os
 import queue
 import re
+import selectors
 import signal
 import socket
 import ssl
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-import zlib
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -101,6 +105,10 @@ _DISABLED_SPECULATIVE_FEATURES = (
 )
 
 
+class BrowserUnavailableError(RuntimeError):
+    """The isolated browser worker could not use its Playwright installation."""
+
+
 def clean_url(raw: str) -> str:
     """A credential-free HTTP(S) URL with punctuation, query and fragment removed."""
     url = str(raw).strip().rstrip(".,!?;:)]}\"'")
@@ -151,7 +159,7 @@ def safe_error(error: object) -> str:
         return "response exceeds the byte limit"
     if "redirect" in message:
         return "redirect blocked"
-    if "content encoding" in message or "encoded response" in message:
+    if "content encoding" in message or "encoded response" in message or "response encoding" in message:
         return "response encoding blocked"
     if "http(s)" in message or "request url" in message:
         return "invalid request URL"
@@ -448,18 +456,6 @@ class _ResponseByteCounter:
             raise ValueError(f"response exceeds the {self.max_bytes}-byte limit")
 
 
-def _charge_shared_bytes(charge_bytes, amount: int) -> None:  # noqa: ANN001
-    if charge_bytes is None or amount <= 0:
-        return
-    owner = getattr(charge_bytes, "__self__", charge_bytes)
-    remaining = getattr(owner, "remaining_bytes", None)
-    available = remaining() if callable(remaining) else None
-    if available is not None and amount > available:
-        charge_bytes(available + 1)
-        raise ValueError("card byte limit exceeded")
-    charge_bytes(amount)
-
-
 def _host_header(target: _ResolvedTarget) -> str:
     host = f"[{target.host}]" if ":" in target.host else target.host
     default_port = 443 if urlsplit(target.url).scheme == "https" else 80
@@ -564,57 +560,6 @@ def _remaining_seconds(deadline: float, clock) -> float:  # noqa: ANN001
     return remaining
 
 
-def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int, on_size=None) -> bytes:  # noqa: ANN001
-    decoder = zlib.decompressobj(wbits)
-    chunks: list[bytes] = []
-    size = 0
-    for offset in range(0, len(data), _READ_CHUNK_BYTES):
-        pending = data[offset : offset + _READ_CHUNK_BYTES]
-        while pending:
-            chunk = decoder.decompress(pending, max_bytes + 1 - size)
-            pending = decoder.unconsumed_tail
-            size += len(chunk)
-            if on_size is not None:
-                on_size(size)
-            if size > max_bytes or pending and size >= max_bytes:
-                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-            chunks.append(chunk)
-    tail = decoder.flush(max_bytes + 1 - size)
-    size += len(tail)
-    if on_size is not None:
-        on_size(size)
-    if size > max_bytes:
-        raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-    if not decoder.eof or decoder.unused_data:
-        raise ValueError("invalid response content encoding")
-    chunks.append(tail)
-    return b"".join(chunks)
-
-
-def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int, on_size=None) -> bytes:  # noqa: ANN001
-    encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
-    decoded = body
-    for encoding in reversed(encodings):
-        if encoding == "identity":
-            continue
-        if encoding in ("gzip", "x-gzip"):
-            try:
-                decoded = _zlib_decode(decoded, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
-            except zlib.error:
-                raise ValueError("invalid response content encoding") from None
-        elif encoding == "deflate":
-            try:
-                decoded = _zlib_decode(decoded, wbits=zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
-            except zlib.error:
-                try:
-                    decoded = _zlib_decode(decoded, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
-                except zlib.error:
-                    raise ValueError("invalid response content encoding") from None
-        else:
-            raise ValueError("unsupported response content encoding")
-    return decoded
-
-
 def _fetch_once(
     url: str,
     *,
@@ -631,7 +576,7 @@ def _fetch_once(
     deadline: float | None = None,
     clock=time.monotonic,  # noqa: ANN001
 ) -> _FetchedResponse:
-    """Fetch one IP-pinned HTTP hop within a decoded response-size and wall-clock limit."""
+    """Fetch one IP-pinned identity-coded HTTP hop within byte and wall-clock limits."""
     import h11
 
     deadline = min(deadline if deadline is not None else float("inf"), clock() + max(float(timeout_s), 0.001))
@@ -726,6 +671,9 @@ def _fetch_once(
                     content_length = -1
                 if content_length > max_bytes:
                     raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+                content_encoding = response_headers.get("content-encoding", "").strip().casefold()
+                if content_encoding not in ("", "identity"):
+                    raise ValueError("unsupported response content encoding")
                 continue
             if isinstance(event, h11.Data):
                 if status is None:
@@ -744,29 +692,11 @@ def _fetch_once(
             raise ValueError("upstream returned an unsupported HTTP event")
 
         _remaining_seconds(deadline, clock)
-        encoded = b"".join(encoded_chunks)
+        body_bytes = b"".join(encoded_chunks)
         raw_total = counter.total
-        wire_overhead = max(0, raw_total - len(encoded))
-        accounted = raw_total
-
-        def account_decoded_size(size: int) -> None:
-            nonlocal accounted
-            desired = max(raw_total, wire_overhead + size)
-            if desired > max_bytes:
-                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-            _charge_shared_bytes(charge_bytes, desired - accounted)
-            accounted = desired
-
-        decoded = _decode_response_body(
-            encoded,
-            response_headers.get("content-encoding", "identity"),
-            max_bytes - wire_overhead,
-            on_size=account_decoded_size,
-        )
-        account_decoded_size(len(decoded))
         fulfilled_headers = _sanitize_response_headers(response_headers)
         assert status is not None
-        result = _FetchedResponse(status, fulfilled_headers, decoded, accounted)
+        result = _FetchedResponse(status, fulfilled_headers, body_bytes, raw_total)
     except Exception as e:
         caught = e
     finally:
@@ -782,6 +712,65 @@ def _fetch_once(
     if result is None:
         raise RuntimeError("source card operation failed")
     return result
+
+
+def _fetch_browser_request(
+    request_url: str,
+    *,
+    method: str,
+    headers: dict,
+    body: bytes | None,
+    resolver,
+    fetcher,
+    clock,
+    card_deadline: float,
+    budget: _CardByteBudget,
+) -> _FetchedResponse:  # noqa: ANN001
+    """Resolve redirects and fetch one browser request entirely in the parent process."""
+    current_url = request_url
+    current_method = method
+    current_body = body
+    headers = _sanitize_request_headers(headers)
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
+        _remaining_seconds(request_deadline, clock)
+        resolved = _resolve_public_target(current_url, resolver=resolver, deadline=request_deadline, clock=clock)
+        if budget.total >= MAX_CARD_BYTES:
+            raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
+        attempt_start = budget.total
+        response = fetcher(
+            current_url,
+            method=current_method,
+            headers=headers,
+            body=current_body,
+            timeout_s=_remaining_seconds(request_deadline, clock),
+            resolver=resolver,
+            resolved=resolved,
+            max_bytes=MAX_RESPONSE_BYTES,
+            charge_bytes=budget.charge,
+            deadline=request_deadline,
+            clock=clock,
+        )
+        _remaining_seconds(request_deadline, clock)
+        if response.size > MAX_RESPONSE_BYTES:
+            raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
+        budget.charge(max(0, response.size - (budget.total - attempt_start)))
+        if not (300 <= response.status < 400):
+            return response
+        location = response.headers.get("location")
+        if response.status not in _REDIRECT_STATUSES or not location:
+            raise ValueError("upstream returned an unsupported redirect response")
+        if redirect_count >= MAX_REDIRECTS:
+            raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
+        current_url = urljoin(current_url, location)
+        _normalize_request_url(current_url)
+        if response.status == 303 or (response.status in (301, 302) and current_method not in ("GET", "HEAD")):
+            current_method = "GET"
+            current_body = None
+            headers = {
+                name: value for name, value in headers.items() if str(name).casefold() not in ("content-length", "content-type")
+            }
+    raise AssertionError("redirect loop did not terminate")
 
 
 def _guarded_goto(
@@ -807,54 +796,6 @@ def _guarded_goto(
     def block_websocket(websocket) -> None:  # noqa: ANN001
         websocket.close()
 
-    def fetch_terminal(request_url: str, *, method: str, headers: dict, body: bytes | None) -> _FetchedResponse:
-        current_url = request_url
-        current_method = method
-        current_body = body
-        headers = _sanitize_request_headers(headers)
-        for redirect_count in range(MAX_REDIRECTS + 1):
-            request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
-            _remaining_seconds(request_deadline, clock)
-            resolved = _resolve_public_target(current_url, resolver=resolver, deadline=request_deadline, clock=clock)
-            if budget.total >= MAX_CARD_BYTES:
-                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-            attempt_start = budget.total
-            response = fetch(
-                current_url,
-                method=current_method,
-                headers=headers,
-                body=current_body,
-                timeout_s=_remaining_seconds(request_deadline, clock),
-                resolver=resolver,
-                resolved=resolved,
-                max_bytes=MAX_RESPONSE_BYTES,
-                charge_bytes=budget.charge,
-                deadline=request_deadline,
-                clock=clock,
-            )
-            _remaining_seconds(request_deadline, clock)
-            if response.size > MAX_RESPONSE_BYTES:
-                raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
-            budget.charge(max(0, response.size - (budget.total - attempt_start)))
-            if not (300 <= response.status < 400):
-                return response
-            location = response.headers.get("location")
-            if response.status not in _REDIRECT_STATUSES or not location:
-                raise ValueError("upstream returned an unsupported redirect response")
-            if redirect_count >= MAX_REDIRECTS:
-                raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
-            current_url = urljoin(current_url, location)
-            _normalize_request_url(current_url)
-            if response.status == 303 or (response.status in (301, 302) and current_method not in ("GET", "HEAD")):
-                current_method = "GET"
-                current_body = None
-                headers = {
-                    name: value
-                    for name, value in headers.items()
-                    if str(name).casefold() not in ("content-length", "content-type")
-                }
-        raise AssertionError("redirect loop did not terminate")
-
     def guard(route, request) -> None:  # noqa: ANN001
         try:
             request_url, _host, _port = _normalize_request_url(str(request.url))
@@ -867,11 +808,16 @@ def _guarded_goto(
             if callable(request_body):
                 request_body = request_body()
             with fetch_lock:
-                response = fetch_terminal(
+                response = _fetch_browser_request(
                     request_url,
                     method=str(getattr(request, "method", "GET")),
                     headers=request_headers,
                     body=request_body,
+                    resolver=resolver,
+                    fetcher=fetch,
+                    clock=clock,
+                    card_deadline=card_deadline,
+                    budget=budget,
                 )
             content_encoding = next(
                 (value for name, value in response.headers.items() if str(name).casefold() == "content-encoding"), ""
@@ -1000,59 +946,194 @@ _BOXES_JS = (
 )
 
 
-def _playwright_driver_pid(manager) -> int | None:  # noqa: ANN001
-    client = getattr(manager, "_client", None)
-    transport = getattr(client, "_transport", None)
-    process = getattr(transport, "_proc", None)
-    pid = getattr(process, "pid", None)
-    return int(pid) if isinstance(pid, int) and pid > 0 else None
+def browser_executable_info(executable: Path) -> dict:
+    """Return a cache-safe identity for a browser executable discovered by the worker."""
+    info = {
+        "chromium_path": hashlib.sha256(str(executable).encode()).hexdigest()[:16],
+        "chromium_exists": executable.is_file(),
+    }
+    if executable.is_file():
+        stat = executable.stat()
+        info["chromium_file"] = [stat.st_size, stat.st_mtime_ns]
+    return info
 
 
-def _evaluate_before_deadline(page, browser, manager, script: str, arg, deadline: float):  # noqa: ANN001, ANN201
-    """Evaluate bounded DOM work while a watchdog owns the remaining card deadline."""
-    remaining = _remaining_seconds(deadline, time.monotonic)
-    expired = threading.Event()
-    driver_pid = _playwright_driver_pid(manager)
-
-    def expire() -> None:
-        expired.set()
-        if driver_pid is not None:
-            try:
-                os.kill(driver_pid, signal.SIGTERM)
-                return
-            except OSError:
-                pass
-        for owner in (page, browser):
-            close = getattr(owner, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - the watchdog is already on the failure path
-                    pass
-
-    watchdog = threading.Timer(remaining, expire)
-    watchdog.daemon = True
-    watchdog.start()
-    try:
-        result = page.evaluate(script, arg) if arg is not None else page.evaluate(script)
-    except Exception:
-        if expired.is_set():
-            raise TimeoutError("card deadline exceeded during DOM evaluation") from None
-        raise
-    finally:
-        watchdog.cancel()
-    if expired.is_set() or time.monotonic() >= deadline:
-        raise TimeoutError("card deadline exceeded during DOM evaluation")
-    return result
-
-
-def _close_quietly(owner) -> None:  # noqa: ANN001
-    close = getattr(owner, "close", None)
-    if callable(close):
+def _kill_browser_group(process: subprocess.Popen) -> None:
+    if os.name == "posix":
         try:
-            close()
-        except Exception:  # noqa: BLE001 - preserve the capture error that caused cleanup
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
             pass
+    else:  # pragma: no cover - CI exercises POSIX process groups
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL is immediate on supported POSIX hosts
+        pass
+
+
+def _write_browser_message(process: subprocess.Popen, message: dict) -> None:
+    if process.stdin is None:
+        raise RuntimeError("browser worker control pipe is unavailable")
+    process.stdin.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+    process.stdin.flush()
+
+
+def _serve_browser_fetch(
+    message: dict,
+    *,
+    root: Path,
+    resolver,
+    fetcher,
+    deadline: float,
+    budget: _CardByteBudget,
+) -> dict:  # noqa: ANN001
+    request_id = message.get("id")
+    try:
+        if not isinstance(request_id, int) or request_id < 0:
+            raise TypeError("browser request id is invalid")
+        headers = message.get("headers", {})
+        if not isinstance(headers, dict):
+            raise TypeError("browser request headers are not a mapping")
+        encoded_body = message.get("body")
+        body = None if encoded_body is None else base64.b64decode(str(encoded_body), validate=True)
+        if body is not None and len(body) > MAX_RESPONSE_BYTES:
+            raise ValueError("browser request body exceeds the byte limit")
+        response = _fetch_browser_request(
+            str(message.get("url", "")),
+            method=str(message.get("method", "GET")),
+            headers=headers,
+            body=body,
+            resolver=resolver,
+            fetcher=fetcher,
+            clock=time.monotonic,
+            card_deadline=deadline,
+            budget=budget,
+        )
+        content_encoding = next(
+            (value for name, value in response.headers.items() if str(name).casefold() == "content-encoding"), ""
+        )
+        if content_encoding and str(content_encoding).strip().casefold() != "identity":
+            raise ValueError("unsupported response content encoding")
+        body_path = root / f"response-{request_id}.body"
+        body_path.write_bytes(response.body)
+        _remaining_seconds(deadline, time.monotonic)
+        return {
+            "type": "fetch_response",
+            "id": request_id,
+            "ok": True,
+            "status": response.status,
+            "headers": _sanitize_response_headers(response.headers),
+            "body": str(body_path),
+        }
+    except Exception as error:  # noqa: BLE001 - only fixed-vocabulary failures cross the process boundary
+        return {
+            "type": "fetch_response",
+            "id": request_id,
+            "ok": False,
+            "error_kind": "value" if isinstance(error, (TypeError, ValueError)) else "runtime",
+            "error": safe_error(error),
+        }
+
+
+def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo, fetcher=None) -> dict:  # noqa: ANN001
+    """Run one browser operation in a killable process group and serve its HTTP requests."""
+    timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
+    deadline = time.monotonic() + timeout_ms / 1000
+    fetch = fetcher or _fetch_once
+    budget = _CardByteBudget(MAX_CARD_BYTES)
+    with tempfile.TemporaryDirectory(prefix="rushes-card-browser-") as folder:
+        root = Path(folder)
+        request_path = root / "request.json"
+        result_path = root / "result.json"
+        request_path.write_text(json.dumps(request))
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned worker module
+            [sys.executable, "-m", "rushes.cards_browser", str(request_path), str(result_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+        )
+        selector = selectors.DefaultSelector()
+        if process.stdout is None:
+            _kill_browser_group(process)
+            raise RuntimeError("browser worker response pipe is unavailable")
+        selector.register(process.stdout, selectors.EVENT_READ)
+        try:
+            while process.poll() is None:
+                remaining = _remaining_seconds(deadline, time.monotonic)
+                events = selector.select(remaining)
+                if not events:
+                    if process.poll() is None:
+                        raise TimeoutError("source card browser deadline exceeded")
+                    break
+                line = process.stdout.readline()
+                if not line:
+                    try:
+                        process.wait(timeout=_remaining_seconds(deadline, time.monotonic))
+                    except subprocess.TimeoutExpired:
+                        raise TimeoutError("source card browser deadline exceeded") from None
+                    break
+                message = json.loads(line)
+                if not isinstance(message, dict) or message.get("type") != "fetch":
+                    raise RuntimeError("browser worker sent an invalid request")
+                response = _serve_browser_fetch(
+                    message,
+                    root=root,
+                    resolver=resolver,
+                    fetcher=fetch,
+                    deadline=deadline,
+                    budget=budget,
+                )
+                _remaining_seconds(deadline, time.monotonic)
+                _write_browser_message(process, response)
+            _remaining_seconds(deadline, time.monotonic)
+        except Exception:
+            if process.poll() is None:
+                _kill_browser_group(process)
+            raise
+        finally:
+            selector.close()
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        if process.returncode or not result_path.is_file():
+            raise RuntimeError("source card browser worker failed")
+        result = json.loads(result_path.read_text())
+        if not isinstance(result, dict) or not result.get("ok"):
+            if isinstance(result, dict) and result.get("playwright_error"):
+                raise BrowserUnavailableError("source card browser worker failed")
+            detail = (
+                result.get("error", "source card operation failed")
+                if isinstance(result, dict)
+                else "source card operation failed"
+            )
+            if isinstance(result, dict) and result.get("error_kind") == "value":
+                raise ValueError(detail)
+            raise RuntimeError(detail)
+        value = result.get("value")
+        if not isinstance(value, dict):
+            raise RuntimeError("source card browser worker returned an invalid result")
+        return value
+
+
+def browser_info(*, timeout_ms: int = 15_000) -> dict:
+    """Inspect Playwright and Chromium in a disposable process with a wall-clock deadline."""
+    try:
+        installed = importlib.metadata.version("playwright")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "missing"
+    try:
+        return _run_browser({"operation": "info"}, timeout_ms)
+    except TimeoutError:
+        return {"playwright": installed, "chromium_exists": False, "chromium_error": "browser inspection timed out"}
 
 
 def capture_page(
@@ -1078,74 +1159,27 @@ def capture_page(
         if got.get("url") == target and got.get("date_key") == today and got.get("phrase") == phrase:
             return {**got, "image": str(image), "cached": True}
 
-    # Delayed import is the optional-extra boundary. Nothing imports browser code while source cards are off.
-    sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
-
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / "page.part.png"
     browser_timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
-    card_deadline = time.monotonic() + MAX_CARD_SECONDS
-    manager = sync_playwright()
-    with manager as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            timeout=min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000))),
-            args=[
-                "--disable-background-networking",
-                "--disable-preconnect",
-                "--dns-prefetch-disable",
-                f"--disable-features={','.join(_DISABLED_SPECULATIVE_FEATURES)}",
-                "--disable-blink-features=SpeculationRules,SpeculationRulesFetchFromHeader,SpeculationRulesPrefetchProxy,SpeculationRulesPrefetchWithSubresources",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+    tmp.unlink(missing_ok=True)
+    try:
+        result = _run_browser(
+            {
+                "operation": "capture",
+                "url": target,
+                "phrase": phrase,
+                "image": str(tmp),
+                "timeout_ms": browser_timeout_ms,
+            },
+            browser_timeout_ms,
+            resolver=resolver,
         )
-        try:
-            context = browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                device_scale_factor=2,
-                color_scheme="dark",
-                locale="en-US",
-                java_script_enabled=False,
-                storage_state=None,
-                service_workers="block",
-            )
-            try:
-                context.clear_cookies()
-                clear_permissions = getattr(context, "clear_permissions", None)
-                if callable(clear_permissions):
-                    clear_permissions()
-                page = context.new_page()
-                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
-                page.set_default_timeout(remaining_ms)
-                _guarded_goto(page, target, remaining_ms, resolver, card_deadline=card_deadline)
-                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
-                page.set_default_timeout(remaining_ms)
-                page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=remaining_ms)
-                boxes = _evaluate_before_deadline(
-                    page, browser, manager, _BOXES_JS, {"phrase": phrase, "scale": 2}, card_deadline
-                )
-                meta = _evaluate_before_deadline(
-                    page,
-                    browser,
-                    manager,
-                    """() => {
-                      const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
-                      return {
-                        title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
-                        publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
-                        date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
-                      };
-                    }""",
-                    None,
-                    card_deadline,
-                )
-                meta = safe_card_data(meta)
-            finally:
-                _close_quietly(context)
-        finally:
-            _close_quietly(browser)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if not tmp.is_file():
+        raise RuntimeError("source card browser worker did not create a capture")
     tmp.replace(image)
     with Image.open(image) as im:
         width, height = im.size
@@ -1155,8 +1189,8 @@ def capture_page(
         "width": width,
         "height": height,
         "phrase": phrase,
-        "boxes": boxes,
-        "metadata": meta,
+        "boxes": result.get("boxes", []),
+        "metadata": result.get("metadata", {}),
     }
     got = safe_card_data(got)
     record.write_text(json.dumps(got, indent=1, ensure_ascii=False))

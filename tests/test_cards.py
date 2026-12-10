@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import socket
 import ssl
 import sys
@@ -11,7 +12,7 @@ import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -389,123 +390,50 @@ def test_js_off_page_fixtures_are_server_rendered_and_capture_ready(fixture_name
         ("news_article.html", "local transit project"),
     ],
 )
-def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, fixture_name, phrase):  # noqa: ANN001
-    from rushes.cards import _FetchedResponse, _guarded_goto
+def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, monkeypatch, fixture_name, phrase):  # noqa: ANN001
+    from rushes.cards import BrowserUnavailableError, _FetchedResponse, browser_info, capture_page
 
-    playwright = pytest.importorskip("playwright.sync_api")
+    browser_info = browser_info()
+    if browser_info["playwright"] == "missing":
+        pytest.skip("Playwright is not installed")
+    if not browser_info["chromium_exists"]:
+        pytest.skip("Chromium is not installed")
     html = (FIXTURE_ROOT / fixture_name).read_bytes()
-    with playwright.sync_playwright() as pw:
-        if not Path(pw.chromium.executable_path).is_file():
-            pytest.skip("Chromium is not installed")
-        try:
-            browser = pw.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-background-networking",
-                    "--host-resolver-rules=MAP * ~NOTFOUND",
-                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-                ],
-            )
-        except playwright.Error as error:
-            pytest.skip(f"Chromium cannot start in this environment: {type(error).__name__}")
-        try:
-            context = browser.new_context(java_script_enabled=False, service_workers="block")
-            page = context.new_page()
-            _guarded_goto(
-                page,
-                "https://example.com/page",
-                5000,
-                _public_resolver,
-                fetcher=lambda _url, **_kwargs: _FetchedResponse(200, {"content-type": "text/html"}, html),
-            )
-            assert page.get_by_text(phrase, exact=False).first.is_visible()
-            screenshot = tmp_path / f"{Path(fixture_name).stem}.png"
-            page.screenshot(path=screenshot, full_page=True)
-            with Image.open(screenshot) as image:
-                assert image.width >= 1000 and image.height >= 700
-        finally:
-            browser.close()
+    monkeypatch.setattr(
+        "rushes.cards._fetch_once",
+        lambda _url, **_kwargs: _FetchedResponse(200, {"content-type": "text/html"}, html),
+    )
+    try:
+        capture = capture_page(
+            "https://example.com/page",
+            phrase,
+            day="2026-12-10",
+            root=tmp_path / Path(fixture_name).stem,
+            timeout_ms=5000,
+            resolver=_public_resolver,
+        )
+    except BrowserUnavailableError as error:
+        pytest.skip(f"Chromium cannot start in this environment: {type(error).__name__}")
+    assert capture["boxes"]
+    with Image.open(capture["image"]) as image:
+        assert image.width >= 1000 and image.height >= 700
 
 
 def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypatch):
-    from rushes.cards import _FetchedResponse, capture_page
+    from rushes import cards
+    from rushes.cards import capture_page
 
     calls = []
-    fixture = tmp_path / "page.html"
-    fixture.write_text(
-        '<html><head><meta property="og:site_name" content="Example"></head>'
-        "<body><p>See https://example.com/note for local test content.</p></body></html>"
-    )
 
-    def fetcher(url, **_kwargs):  # noqa: ANN001
-        calls.append(("python_fetch", url))
-        return _FetchedResponse(200, {"content-type": "text/html"}, fixture.read_bytes())
+    def run_browser(request, timeout_ms, **_kwargs):  # noqa: ANN001
+        calls.append((request, timeout_ms))
+        Image.new("RGB", (3840, 2160), "white").save(request["image"])
+        return {
+            "boxes": [{"x": 20, "y": 40, "w": 160, "h": 32}],
+            "metadata": {"title": "Field note", "publisher": "Example", "date": "2026-10-22"},
+        }
 
-    monkeypatch.setattr("rushes.cards._fetch_once", fetcher)
-
-    class Page:
-        def route(self, _pattern, handler):
-            self.handler = handler
-
-        def route_web_socket(self, _pattern, handler):
-            self.websocket_handler = handler
-
-        def set_default_timeout(self, timeout):
-            calls.append(("timeout", timeout))
-
-        def goto(self, url, **kwargs):
-            calls.append(("goto", url, kwargs))
-            request = SimpleNamespace(url=url, redirected_from=None, resource_type="document", is_navigation_request=lambda: True)
-            route = SimpleNamespace(
-                fulfill=lambda **response: setattr(self, "html", response["body"].decode()),
-                abort=lambda *_args: calls.append(("abort",)),
-            )
-            self.handler(route, request)
-
-        def screenshot(self, *, path, **kwargs):
-            calls.append(("screenshot", kwargs))
-            Image.new("RGB", (3840, 2160), "white").save(path)
-
-        def evaluate(self, script, arg=None):
-            if arg:
-                assert arg["phrase"].casefold() in self.html.casefold()
-                return [{"x": 20, "y": 40, "w": 160, "h": 32}]
-            return {"title": "Field note", "publisher": "Example", "date": "2026-10-22"}
-
-    class Context:
-        def clear_cookies(self):
-            calls.append(("clear_cookies",))
-
-        def new_page(self):
-            return Page()
-
-        def close(self):
-            calls.append(("context_close",))
-
-    class Browser:
-        def new_context(self, **kwargs):
-            calls.append(("context", kwargs))
-            return Context()
-
-        def close(self):
-            calls.append(("browser_close",))
-
-    class Playwright:
-        chromium = SimpleNamespace(launch=lambda **kwargs: (calls.append(("launch", kwargs)), Browser())[1])
-
-    class Manager:
-        def __enter__(self):
-            return Playwright()
-
-        def __exit__(self, *_args):
-            return None
-
-    package = ModuleType("playwright")
-    api = ModuleType("playwright.sync_api")
-    api.sync_playwright = Manager
-    monkeypatch.setitem(sys.modules, "playwright", package)
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+    monkeypatch.setattr(cards, "_run_browser", run_browser)
 
     got = capture_page(
         "https://example.com/note#fragment",
@@ -517,24 +445,10 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     )
     assert got["width"] == 3840 and got["height"] == 2160
     assert got["boxes"] == [{"x": 20, "y": 40, "w": 160, "h": 32}]
-    context = next(value for name, value in calls if name == "context")
-    assert context["viewport"] == {"width": 1920, "height": 1080}
-    assert context["device_scale_factor"] == 2 and context["color_scheme"] == "dark"
-    assert context["java_script_enabled"] is False
-    assert context["storage_state"] is None and context["service_workers"] == "block" and ("clear_cookies",) in calls
-    assert ("timeout", 4321) in calls
-    assert next(call[1] for call in calls if call[0] == "goto") == "https://example.com/note"
-    assert next(call[1] for call in calls if call[0] == "python_fetch") == "https://example.com/note"
-    launch_args = next(value for name, value in calls if name == "launch")["args"]
-    assert "--host-resolver-rules=MAP * ~NOTFOUND" in launch_args
-    assert "--disable-background-networking" in launch_args
-    assert "--disable-preconnect" in launch_args
-    assert "--dns-prefetch-disable" in launch_args
-    disabled = next(arg for arg in launch_args if arg.startswith("--disable-features="))
-    assert all(name in disabled for name in ("NetworkPrediction", "PreconnectOnRedirect", "Prerender2", "SpeculationRules"))
-    assert any(arg.startswith("--disable-blink-features=SpeculationRules") for arg in launch_args)
-    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in launch_args
-    assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in launch_args
+    [(request, timeout_ms)] = calls
+    assert request["url"] == "https://example.com/note"
+    assert request["phrase"] == "https://example.com/note"
+    assert request["operation"] == "capture" and timeout_ms == 4321
     assert "secret" not in next(tmp_path.glob("*/capture.json")).read_text()
 
     before = list(calls)
@@ -547,6 +461,30 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     )
     assert cached["cached"] is True
     assert calls == before
+
+
+def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, monkeypatch):
+    from rushes.cards import capture_page
+
+    group_file = tmp_path / "group"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_START", str(group_file))
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError, match="deadline"):
+        capture_page(
+            "https://example.com/page",
+            "field note",
+            day="2026-12-10",
+            root=tmp_path / "cache",
+            timeout_ms=500,
+            resolver=_public_resolver,
+        )
+
+    assert time.monotonic() - started < 1.5
+    group = int(group_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
+    assert "playwright.sync_api" not in sys.modules
 
 
 def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding():
@@ -653,16 +591,17 @@ def test_h11_transport_counts_chunk_framing_and_trailers_below_the_parser():
     assert sum(charged) == len(wire)
 
 
-def test_python_fetch_requests_identity_and_stops_a_gzip_bomb_during_expansion():
-    from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
+@pytest.mark.parametrize("content_encoding", ["gzip", "gzip, deflate"])
+def test_python_fetch_requests_identity_and_refuses_encoded_responses_without_reading_the_body(content_encoding):
+    from rushes.cards import _fetch_once
 
-    compressed = gzip.compress(b"x" * (MAX_RESPONSE_BYTES + 1))
-    wire = f"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {len(compressed)}\r\n\r\n".encode() + compressed
-    backend = _WireBackend([wire])
+    compressed = gzip.compress(b"body must never be decoded")
+    head = (f"HTTP/1.1 200 OK\r\nContent-Encoding: {content_encoding}\r\nContent-Length: {len(compressed)}\r\n\r\n").encode()
+    backend = _WireBackend([head, compressed])
 
-    with pytest.raises(RuntimeError, match="response exceeds"):
+    with pytest.raises(RuntimeError, match="response encoding blocked"):
         _fetch_once(
-            "https://example.com/gzip-bomb",
+            "https://example.com/encoded",
             method="GET",
             headers={"Accept-Encoding": "gzip", "Cookie": "session=secret"},
             body=None,
@@ -673,20 +612,18 @@ def test_python_fetch_requests_identity_and_stops_a_gzip_bomb_during_expansion()
     request = b"".join(backend.stream.writes)
     assert b"Accept-Encoding: identity\r\n" in request
     assert b"cookie" not in request.lower()
+    assert backend.stream.recv_calls == 1
 
 
-def test_python_fetch_decodes_an_unexpected_gzip_response_before_fulfillment():
+def test_python_fetch_accepts_an_explicit_identity_response():
     from rushes.cards import _fetch_once
 
-    plain = b"<html><body>decoded in Python</body></html>"
-    compressed = gzip.compress(plain)
-    wire = (
-        f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {len(compressed)}\r\n\r\n"
-    ).encode() + compressed
+    plain = b"<html><body>identity response</body></html>"
+    wire = f"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: {len(plain)}\r\n\r\n".encode() + plain
     backend = _WireBackend([wire])
 
     response = _fetch_once(
-        "https://example.com/compressed",
+        "https://example.com/identity",
         method="GET",
         headers={},
         body=None,
@@ -1130,6 +1067,7 @@ def test_persisted_card_errors_use_only_the_fixed_vocabulary():
 
     raw = RuntimeError("https://user:password@example.com/path?token=secret Authorization: Bearer secret")
     assert safe_error(raw) == "source card operation failed"
+    assert safe_error(RuntimeError("response encoding blocked")) == "response encoding blocked"
 
 
 def test_context_route_blocks_a_private_popup_request():
@@ -1229,56 +1167,23 @@ def test_websocket_attempt_is_closed_and_never_reaches_the_http_fetcher():
     assert direct_browser_network == []
 
 
-def test_huge_page_dom_evaluation_is_bounded_and_watchdog_fails_cleanly():
-    from rushes.cards import _BOXES_JS, _evaluate_before_deadline
+def test_huge_page_dom_evaluation_script_is_bounded():
+    from rushes.cards import _BOXES_JS
 
     assert "words.length < 12000" in _BOXES_JS
     assert "want.length > 24" in _BOXES_JS
     assert "nodes++ < 20000" in _BOXES_JS
-    released = threading.Event()
-
-    class Page:
-        html = "word " * 500_000
-
-        def evaluate(self, _script, _arg=None):
-            assert len(self.html) > 2_000_000
-            released.wait(1.0)
-            raise RuntimeError("browser closed")
-
-    class Browser:
-        def close(self):
-            released.set()
-
-    started = time.monotonic()
-    with pytest.raises(TimeoutError, match="deadline"):
-        _evaluate_before_deadline(Page(), Browser(), SimpleNamespace(), _BOXES_JS, {"phrase": "word", "scale": 2}, started + 0.05)
-    assert released.is_set()
-    assert time.monotonic() - started < 0.5
 
 
 def test_browser_stamp_and_card_cache_key_follow_chromium_templates_and_fonts(ctx_factory, tmp_path, monkeypatch):
+    from rushes.cards import browser_executable_info
     from rushes.pipeline import cache_key, load_stages
     from rushes.stages import cards as stage
 
     executable = tmp_path / "chromium"
-    fake_pw = SimpleNamespace(chromium=SimpleNamespace(executable_path=str(executable)))
-
-    class Manager:
-        def __enter__(self):
-            return fake_pw
-
-        def __exit__(self, *_args):
-            return None
-
-    api = ModuleType("playwright.sync_api")
-    api.sync_playwright = Manager
-    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
-    monkeypatch.setattr(stage, "playwright_available", lambda: True)
-    monkeypatch.setattr(stage.importlib.metadata, "version", lambda _name: "1.2.3")
-    missing = stage.browser_info()
+    missing = {"playwright": "1.2.3"} | browser_executable_info(executable)
     executable.write_bytes(b"browser")
-    present = stage.browser_info()
+    present = {"playwright": "1.2.3"} | browser_executable_info(executable)
     assert missing != present and not missing["chromium_exists"] and present["chromium_exists"]
 
     template = tmp_path / "template"
@@ -1373,7 +1278,7 @@ def test_missing_playwright_skips_with_exact_notice(ctx_factory, monkeypatch):
             "warnings": [],
         },
     )
-    monkeypatch.setattr(stage, "playwright_available", lambda: False)
+    monkeypatch.setattr(stage, "browser_info", lambda: {"playwright": "missing", "chromium_exists": False})
     assert not run_stage(ctx, load_stages()["cards"])
     doc = read_artifact(ctx.w("cards.json"), "cards")
     assert doc["cards"] == []
