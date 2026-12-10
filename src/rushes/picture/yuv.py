@@ -22,6 +22,7 @@ __all__ = [
     "Layout",
     "join_planes",
     "layout",
+    "plane_bounds",
     "planar_fmt",
     "rgb_to_yuv",
     "rgb_to_yuv_resized",
@@ -100,6 +101,15 @@ def _scale(lay: Layout, rng: str) -> tuple[float, float, float, float]:
     if rng == "pc":
         return 0.0, float(full), float(1 << (lay.bits - 1)), float(full)
     return 16.0 * s, 219.0 * s, 128.0 * s, 224.0 * s
+
+
+def plane_bounds(lay: Layout, rng: str, plane: int) -> tuple[int, int]:
+    """Inclusive stored-code bounds for a luma (0) or chroma (1/2) plane in ``rng``."""
+    full = (1 << lay.bits) - 1
+    if rng == "pc":
+        return 0, full
+    scale = 1 << (lay.bits - 8)
+    return (16 * scale, 235 * scale) if plane == 0 else (16 * scale, 240 * scale)
 
 
 def _up(c: np.ndarray, lay: Layout, w: int, h: int) -> np.ndarray:

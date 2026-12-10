@@ -94,9 +94,9 @@ each one's scale and shift is fitted to the previous one, so a piece has one rel
 
 `bokeh_halo` (halo score of the composite at most 0.05 above the source's on the same alpha), `bokeh_halo_p90` (the
 90th percentile of the per-pixel halo deviation at most 0.10 above the source's; the 99th saturates at the cap of 1
-even in the source), `bokeh_band_range` (on every frame, at most 1e-4 of the soft band's pixel-frames may lie
-outside the local [min, max] of the subject's and the blurred background's luma by more than 0.05 plus one stored
-luma code of rounding uncertainty, or be clipped),
+even in the source), `bokeh_band_range` (on every frame, measured on an at-most-960 px proxy of the stored luma: the
+output, source and background use the same source colour matrix; at most 1e-4 of the soft band's pixel-frames may lie
+outside the local [min, max] by more than 0.05 plus one stored luma code of rounding uncertainty, or be clipped),
 `bokeh_plate_flicker`
 (the blurred background flickers no more than the source's on static frames), `bokeh_subject` (0 alpha-1 samples
 changed in the delivered piece; left out when the mezzanine is ProRes, which is not checked bit-exact:
@@ -110,4 +110,7 @@ subject samples exact. On the synthetic 3840x2160 benchmark (`scripts/bench_boke
 the bokeh/2 reference steps total 0.45 fps; bokeh/3's serial steps total 4.62 fps and its six-worker frame pool runs
 at 15.24 fps. Dynamic depth and opt-in face sharpen retain their more expensive paths. The render-graph alternative
 was rejected: it would duplicate the cached plate, matte-edge QA, deterministic per-frame grain and
-subject-preservation logic in an ffmpeg graph and make previews and range-cache reuse harder.
+subject-preservation logic in an ffmpeg graph and make previews and range-cache reuse harder. The pool normally holds
+at most two pending full-resolution frames per worker, but also caps their conservative byte estimate to the smaller
+of 1 GiB and one quarter of current memory headroom (with one frame as the minimum); 4K/8K and 4:4:4 inputs therefore
+retain fewer frames. `RUSHES_FRAME_THREADS` controls its worker count and skin's together.

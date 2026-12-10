@@ -50,13 +50,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import mezzanine
+from .. import hardware, mezzanine
 from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.depth import DepthReq, read_depth, release_models
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
 from ..events import tick
 from ..ffpipe import Pipe
+from ..frame_pool import frame_pool_pending, frame_workers, ordered_frame_pool
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.bokeh import (
@@ -76,6 +77,7 @@ from ..picture.yuv import (
     join_planes,
     layout,
     planar_fmt,
+    plane_bounds,
     rgb_to_yuv,
     splice,
     split_planes,
@@ -232,6 +234,53 @@ class _Flicker:
 
 
 PASS1_SHARE = 0.25  # in-piece progress: the analysis pass's share of a piece's work (pass 2 blurs and encodes)
+POOL_MAX_BYTES = 1 << 30  # completed frames can be large; never retain more than 1 GiB or 1/4 of current headroom
+
+
+def _grain_luma(y: np.ndarray, delta: np.ndarray, rng: str, lay: Layout, *, return_clipped: bool = False):  # noqa: ANN202
+    """Add a stored-code luma delta, clamped to the declared full/limited range."""
+    lo, hi = plane_bounds(lay, rng, 0)
+    raw = y.astype(np.float32) + np.asarray(delta, np.float32)
+    clipped = (raw < lo) | (raw > hi)
+    out = np.clip(np.rint(raw), lo, hi).astype(lay.dtype)
+    return (out, clipped) if return_clipped else out
+
+
+def _qa_luma_planes(
+    out_y: np.ndarray,
+    source_y: np.ndarray,
+    background_y: np.ndarray,
+    alpha: np.ndarray,
+    clipped: np.ndarray | None,
+    work: tuple[int, int],
+    rng: str,
+    lay: Layout,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """All planar range-QA inputs on the same at-most-960 px, matrix-coded stored-luma proxy."""
+    from ..picture.yuv import _resize  # noqa: PLC0415
+
+    scale = float(1 << (lay.bits - 8))
+    off, span = (0.0, float((1 << lay.bits) - 1)) if rng == "pc" else (16.0 * scale, 219.0 * scale)
+
+    def luma_proxy(y: np.ndarray) -> np.ndarray:
+        return np.clip((_resize(y, work, area=True) - off) / span, 0.0, 1.0)
+
+    qa_alpha = resize(alpha, work)
+    qa_clipped = np.zeros(qa_alpha.shape, bool)
+    if clipped is not None:
+        qa_clipped = _resize(np.asarray(clipped, np.float32), work, area=True) > 0.0
+    return luma_proxy(out_y), luma_proxy(source_y), luma_proxy(background_y), qa_alpha, qa_clipped
+
+
+def _pool_limits(size: tuple[int, int], work: tuple[int, int], lay: Layout) -> tuple[int, int]:
+    """Worker and pending-frame caps whose conservative retained/working arrays fit the bokeh byte budget."""
+    W, H = size
+    workers = frame_workers()
+    pixels, proxy = W * H, work[0] * work[1]
+    item_bytes = 2 * lay.frame_bytes(W, H) + 13 * pixels + 24 * proxy
+    safe = hardware.mem_headroom_bytes() // 4
+    budget = max(item_bytes, min(POOL_MAX_BYTES, safe))
+    return workers, frame_pool_pending(item_bytes, budget, workers=workers)
 
 
 def _bokeh_piece(
@@ -295,25 +344,21 @@ def _bokeh_piece(
     try:
         fast_static = static_blurred is not None and p["face_sharpen"] <= 0
         if fast_static:
-            from collections import deque  # noqa: PLC0415
-            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
             try:
                 import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
 
                 cv2.setNumThreads(1)  # frame workers own parallelism; nested OpenCV pools oversubscribe this box
             except ImportError:
                 pass
-            from ..picture.yuv import _resize  # noqa: PLC0415
-
-            rec709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
             scale = float(1 << (lay.bits - 8))
-            off, span = (0.0, float((1 << lay.bits) - 1)) if colour.src_range == "pc" else (16.0 * scale, 219.0 * scale)
+            span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
+            workers, pending = _pool_limits(size, work, lay)
+            assert static_backgrounds is not None
+            background_y = static_backgrounds[0][0]
 
             def prepare(item):  # noqa: ANN001, ANN202
                 i, (pl, a) = item
-                a_s = resize(a, work)
-                planes = composite_yuv(
+                planes, clipped = composite_yuv(
                     pl,
                     a,
                     static_blurred,
@@ -324,47 +369,48 @@ def _bokeh_piece(
                     lay,
                     keep=a >= 1.0,
                     backgrounds=static_backgrounds,
+                    return_clipped=True,
                 )
-                qa_out = np.clip((_resize(planes[0], work, area=True) - off) / span, 0.0, 1.0)
-                qa_src = np.clip((_resize(pl[0], work, area=True) - off) / span, 0.0, 1.0)
-                bad = band_range_luma(qa_out, a_s, static_blurred @ rec709, qa_src, quantum=1.0 / span)
                 if sigma > 0.0:
                     rng = np.random.default_rng([s0 + i, 7])
                     g = rng.normal(0.0, sigma, (H, W)).astype(np.float32) * (1.0 - a)
-                    Y = np.clip(np.rint(planes[0].astype(np.float32) + g * span / 255.0), 0, (1 << lay.bits) - 1)
-                    planes = (Y.astype(lay.dtype), planes[1], planes[2])
+                    original_y = planes[0]
+                    Y, grain_clipped = _grain_luma(original_y, g * span / 255.0, colour.src_range, lay, return_clipped=True)
+                    kept = a >= 1.0
+                    Y[kept] = original_y[kept]
+                    grain_clipped[kept] = False
+                    planes = (Y, planes[1], planes[2])
+                    clipped |= grain_clipped
+                qa_out, qa_src, qa_blur, a_s, qa_clipped = _qa_luma_planes(
+                    planes[0], pl[0], background_y, a, clipped, work, colour.src_range, lay
+                )
+                bad = band_range_luma(qa_out, a_s, qa_blur, qa_src, quantum=1.0 / span, clipped=qa_clipped)
                 halo = None
                 if i % HALO_EVERY == 0:
                     halo = halo_deviations(a_s, qa_out), halo_deviations(a_s, qa_src)
                 return i, planes, a_s, bad, halo
 
             source = enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
-            workers = min(6, os.cpu_count() or 1)
-            with ThreadPoolExecutor(workers, thread_name_prefix="rushes-bokeh") as pool:
-                pending = deque()
-                for item in source:
-                    pending.append(pool.submit(prepare, item))
-                    if len(pending) < workers * 2:
-                        continue
-                    i, planes, a_s, counts, halo = pending.popleft().result()
-                    bad, nb, clipped = counts
-                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
-                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
-                    if halo is not None and halo[0] is not None and halo[1] is not None:
-                        halos.append(halo[0])
-                        halos_src.append(halo[1])
-                    proc.stdin.write(join_planes(*planes))
-                    n += 1
-                while pending:
-                    i, planes, a_s, counts, halo = pending.popleft().result()
-                    bad, nb, clipped = counts
-                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
-                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
-                    if halo is not None and halo[0] is not None and halo[1] is not None:
-                        halos.append(halo[0])
-                        halos_src.append(halo[1])
-                    proc.stdin.write(join_planes(*planes))
-                    n += 1
+            for i, planes, a_s, counts, halo in ordered_frame_pool(
+                source,
+                prepare,
+                workers=workers,
+                max_pending=pending,
+                thread_name_prefix="rushes-bokeh",
+            ):
+                bad, nb, clipped = counts
+                band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
+                plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
+                if halo is not None and halo[0] is not None and halo[1] is not None:
+                    halos.append(halo[0])
+                    halos_src.append(halo[1])
+                tick(
+                    PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1),
+                    image=lambda q=planes: rgb_of(q),
+                    at=i + 1,
+                )
+                proc.stdin.write(join_planes(*planes))
+                n += 1
 
         source = [] if fast_static else enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
         for i, (pl, a) in source:
@@ -389,6 +435,8 @@ def _bokeh_piece(
             keep = a >= 1.0
             from ..picture.yuv import _resize  # noqa: PLC0415
 
+            scale = float(1 << (lay.bits - 8))
+            span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
             if p["face_sharpen"] > 0:
                 # Face sharpen is opt-in and needs full-resolution RGB.  Keep the bokeh/2 path for it; the default
                 # path below never materialises a full float RGB frame.
@@ -399,15 +447,19 @@ def _bokeh_piece(
                 if m is not None:
                     out = sharpen_face(out, m, p["face_sharpen"])
                     keep &= m <= 0
+                clipped_full = ((out < 0.0) | (out > 1.0)).any(-1)
                 out = np.clip(out, 0.0, 1.0)
                 planes = rgb_to_yuv(out, colour.matrix, colour.src_range, lay)
                 rec709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
-                out_y, blur_y, src_y = out @ rec709, out_bg @ rec709, y_of(pl[0])
-                qa_out, qa_blur, qa_src, qa_a = out_y, blur_y, src_y, a
+                qa_out = _resize(out @ rec709, work, area=True)
+                qa_blur = _resize(out_bg @ rec709, work, area=True)
+                qa_src = _resize(rgb @ rec709, work, area=True)
+                qa_a = resize(a, work)
                 spliced = False
+                preview = out
             else:
                 a_used = a
-                planes = composite_yuv(
+                planes, background_planes, clipped_full = composite_yuv(
                     pl,
                     a,
                     blurred,
@@ -418,37 +470,46 @@ def _bokeh_piece(
                     lay,
                     keep=keep,
                     backgrounds=static_backgrounds,
+                    return_background=True,
+                    return_clipped=True,
                 )
-                scale = float(1 << (lay.bits - 8))
-                off, span = (0.0, float((1 << lay.bits) - 1)) if colour.src_range == "pc" else (16.0 * scale, 219.0 * scale)
-                qa_out = np.clip((_resize(planes[0], work, area=True) - off) / span, 0.0, 1.0)
-                qa_src = np.clip((_resize(pl[0], work, area=True) - off) / span, 0.0, 1.0)
-                qa_blur = np.asarray(blurred, np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-                qa_a = a_s
-                src_y = None
                 spliced = True
-            quantum = 1.0 / span if spliced else 0.0
-            bad, nb, clipped = band_range_luma(qa_out, qa_a, qa_blur, qa_src, quantum=quantum)
-            band_bad += bad
-            band_px += nb
-            band_clipped += clipped
+                preview = None
             if sigma > 0.0:
                 rng = np.random.default_rng([s0 + i, 7])
                 g = rng.normal(0.0, sigma, (H, W)).astype(np.float32) * (1.0 - a_used)
                 if sw is not None:
                     g *= 1.0 - _resize(sw[..., 0], size)
-                scale = float(1 << (lay.bits - 8))
-                span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
-                Y = np.clip(np.rint(planes[0].astype(np.float32) + g * span / 255.0), 0, (1 << lay.bits) - 1)
-                planes = (Y.astype(lay.dtype), planes[1], planes[2])
+                original_y = planes[0]
+                Y, grain_clipped = _grain_luma(original_y, g * span / 255.0, colour.src_range, lay, return_clipped=True)
+                if spliced:
+                    Y[keep] = original_y[keep]
+                    grain_clipped[keep] = False
+                planes = (Y, planes[1], planes[2])
+                clipped_full |= grain_clipped
             if not spliced:
                 planes = splice(planes, pl, keep, lay)
+                qa_clipped = _resize(clipped_full.astype(np.float32), work, area=True) > 0.0
+                quantum = 0.0
+            else:
+                qa_out, qa_src, qa_blur, qa_a, qa_clipped = _qa_luma_planes(
+                    planes[0], pl[0], background_planes[0], a, clipped_full, work, colour.src_range, lay
+                )
+                quantum = 1.0 / span
+            bad, nb, clipped = band_range_luma(qa_out, qa_a, qa_blur, qa_src, quantum=quantum, clipped=qa_clipped)
+            band_bad += bad
+            band_px += nb
+            band_clipped += clipped
             if i % HALO_EVERY == 0:
                 ho, hs = halo_deviations(a, y_of(planes[0])), halo_deviations(a, y_of(pl[0]))
                 if ho is not None and hs is not None:
                     halos.append(ho)
                     halos_src.append(hs)
-            tick(PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1), image=out, at=i + 1)  # the frame just made (live, throttled)
+            tick(
+                PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1),
+                image=preview if preview is not None else lambda q=planes: rgb_of(q),
+                at=i + 1,
+            )
             try:
                 proc.stdin.write(join_planes(*planes))
             except BrokenPipeError:

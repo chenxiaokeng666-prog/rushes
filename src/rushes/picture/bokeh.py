@@ -166,6 +166,7 @@ def composite_yuv(
     lay,  # noqa: ANN001
     keep: np.ndarray | None = None,
     return_background: bool = False,
+    return_clipped: bool = False,
     backgrounds=None,  # noqa: ANN001
 ):  # noqa: ANN201
     """Fast bokeh/3 composite in the base's stored YUV planes.
@@ -178,23 +179,31 @@ def composite_yuv(
     The bokeh/2 per-channel RGB foreground clamp and full-resolution alpha refinement do not commute with YUV.  They
     are deliberately omitted here; this is bounded against `edge_composite_reference` by the bokeh equivalence test.
     """
-    from .yuv import _resize  # noqa: PLC0415
+    from .yuv import _resize, plane_bounds  # noqa: PLC0415
 
     new, old = backgrounds or composite_yuv_backgrounds(blurred, plate_fill, size, matrix, rng, lay)
     a = np.asarray(alpha, np.float32)
-    full = (1 << lay.bits) - 1
     out = []
+    clipped_full = np.zeros(a.shape, bool)
     for i, (src, bn, bo) in enumerate(zip(base, new, old)):
         shape = (src.shape[1], src.shape[0])
         ap = a if a.shape == src.shape else _resize(a, shape, area=True)
         band = (ap >= EDGE_LO) & (ap < 1.0)
-        dst = np.array(bn, copy=True)
+        lo, hi = plane_bounds(lay, rng, i)
+        dst = np.clip(bn, lo, hi).astype(lay.dtype, copy=True)
         if band.any():
             av = ap[band]
             physical = src[band].astype(np.float32) + (1.0 - av) * (bn[band].astype(np.float32) - bo[band].astype(np.float32))
             s = _smoothstep(EDGE_LO, EDGE_HI, av)
             values = s * physical + (1.0 - s) * bn[band]
-            dst[band] = np.clip(np.rint(values), 0, full).astype(lay.dtype)
+            clipped = (values < lo) | (values > hi)
+            dst[band] = np.clip(np.rint(values), lo, hi).astype(lay.dtype)
+            plane_clipped = np.zeros(src.shape, bool)
+            plane_clipped[band] = clipped
+            if i:
+                plane_clipped = np.repeat(np.repeat(plane_clipped, 1 << lay.sy, axis=0), 1 << lay.sx, axis=1)
+                plane_clipped = plane_clipped[: a.shape[0], : a.shape[1]]
+            clipped_full |= plane_clipped
         if keep is not None:
             kept = np.asarray(keep, bool)
             if i:
@@ -207,7 +216,13 @@ def composite_yuv(
             dst[kept] = src[kept]
         out.append(dst)
     planes = (out[0], out[1], out[2])
-    return (planes, new) if return_background else planes
+    if return_background and return_clipped:
+        return planes, new, clipped_full
+    if return_background:
+        return planes, new
+    if return_clipped:
+        return planes, clipped_full
+    return planes
 
 
 def composite_yuv_backgrounds(
@@ -452,6 +467,7 @@ def band_range_luma(
     blurred: np.ndarray,
     frame: np.ndarray,
     quantum: float = 0.0,
+    clipped: np.ndarray | None = None,
 ) -> tuple[int, int, int]:
     """`band_range` on float32 luma maps in [0, 1], avoiding three full RGB frames in the YUV fast path.
 
@@ -467,7 +483,10 @@ def band_range_luma(
     yo, ys, yb = (np.asarray(x, np.float32) for x in (out, frame, blurred))
     H, W = a.shape
     size = 2 * r + 1
-    bad = total = 0
+    clipped_map = np.zeros_like(band) if clipped is None else np.asarray(clipped, bool)
+    if clipped_map.shape != band.shape:
+        raise ValueError("band_range_luma: clipped map and alpha must have the same shape")
+    bad = total = clipped_total = 0
     rows, cols = np.nonzero(band)
     for y0 in range(int(rows.min()) // EDGE_TILE * EDGE_TILE, int(rows.max()) + 1, EDGE_TILE):
         y1 = min(H, y0 + EDGE_TILE)
@@ -484,10 +503,12 @@ def band_range_luma(
             lo = np.minimum(ndi.minimum_filter(np.where(sub, ys[ext], np.inf), size), ndi.minimum_filter(yb[ext], size))
             hi = np.maximum(ndi.maximum_filter(np.where(sub, ys[ext], -np.inf), size), ndi.maximum_filter(yb[ext], size))
             tolerance = RANGE_TOL + quantum
+            clipped_core = bc & clipped_map[core]
             fail = bc & ((yo[core] < lo[inner] - tolerance) | (yo[core] > hi[inner] + tolerance))
-            bad += int(fail.sum())
+            bad += int((fail | clipped_core).sum())
             total += int(bc.sum())
-    return bad, total, 0
+            clipped_total += int(clipped_core.sum())
+    return bad, total, clipped_total
 
 
 def _hp_gain(sigma: float = 1.0) -> float:

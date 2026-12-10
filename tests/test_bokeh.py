@@ -340,6 +340,38 @@ def test_planar_composite_keeps_constant_regions_exact():
     assert np.array_equal(out[0][a >= 1.0], base[0][a >= 1.0])
 
 
+def test_planar_composite_clamps_changed_samples_to_tv_range():
+    """A limited-range composite may not create superblack/superwhite luma or chroma in its changed region."""
+    from rushes.picture.bokeh import composite_yuv
+    from rushes.picture.yuv import layout
+
+    lay = layout("yuv444p")
+    assert lay is not None
+    shape = (8, 8)
+    alpha = np.full(shape, 0.5, np.float32)
+    base = tuple(np.full(shape, value, np.uint8) for value in (255, 255, 0))
+    new = tuple(np.full(shape, value, np.uint8) for value in (235, 240, 16))
+    old = tuple(np.full(shape, value, np.uint8) for value in (16, 16, 240))
+    y, u, v = composite_yuv(
+        base, alpha, np.zeros((*shape, 3)), np.zeros((*shape, 3)), (8, 8), "bt709", "tv", lay, backgrounds=(new, old)
+    )
+    assert 16 <= int(y.min()) <= int(y.max()) <= 235
+    assert 16 <= int(u.min()) <= int(u.max()) <= 240
+    assert 16 <= int(v.min()) <= int(v.max()) <= 240
+
+
+def test_grain_clamps_luma_to_tv_range():
+    from rushes.picture.yuv import layout
+    from rushes.stages.bokeh import _grain_luma
+
+    lay = layout("yuv420p")
+    assert lay is not None
+    y = np.array([[16, 235]], np.uint8)
+    grain = np.array([[-100.0, 100.0]], np.float32)
+    got = _grain_luma(y, grain, "tv", lay)
+    assert got.tolist() == [[16, 235]]
+
+
 def _pocket_scene():
     """A bright wall (0.9), a mid-grey subject (alpha 1, 0.5) on the right, a 3 px dark chair strip (0.05) in the
     background right next to the subject's soft edge, and a dark pocket in the edge band: alpha 0.15 over the chair."""
@@ -385,6 +417,50 @@ def test_band_range_luma_accounts_for_stored_luma_rounding_only():
     assert band_range_luma(tied, a, blurred, source, quantum=quantum)[0] == 0
     outside = tied + np.float32(1e-4)
     assert band_range_luma(outside, a, blurred, source, quantum=quantum)[0] == a.size
+
+
+def test_band_range_luma_reports_clipped_band_pixels():
+    from rushes.picture.bokeh import EDGE_LO, band_range_luma
+
+    a = np.full((32, 64), EDGE_LO, np.float32)
+    luma = np.full_like(a, 0.4)
+    clipped = np.zeros_like(a, bool)
+    clipped[10:12, 20:23] = True
+    bad, total, n_clipped = band_range_luma(luma, a, luma, luma, clipped=clipped)
+    assert total == a.size and bad == n_clipped == 6
+
+
+def test_band_range_proxy_uses_the_stored_matrix_luma():
+    """BT.601 red is about 0.299 luma, not Rec.709's 0.213; QA uses the already matrix-coded background plane."""
+    from rushes.picture.bokeh import composite_yuv_backgrounds
+    from rushes.picture.yuv import layout
+    from rushes.stages.bokeh import _qa_luma_planes
+
+    lay = layout("yuv444p")
+    assert lay is not None
+    red = np.zeros((8, 16, 3), np.float32)
+    red[..., 0] = 1.0
+    backgrounds = composite_yuv_backgrounds(red, red, (16, 8), "bt601", "tv", lay)
+    alpha = np.full((8, 16), 0.5, np.float32)
+    out, source, background, qa_alpha, qa_clipped = _qa_luma_planes(
+        backgrounds[0][0], backgrounds[0][0], backgrounds[0][0], alpha, None, (8, 4), "tv", lay
+    )
+    assert np.allclose(out, (81 - 16) / 219, atol=1 / 219)
+    assert np.array_equal(source, out) and np.array_equal(background, out)
+    assert qa_alpha.shape == qa_clipped.shape == (4, 8) and not qa_clipped.any()
+
+
+def test_bokeh_pool_pending_count_scales_with_frame_layout(monkeypatch):
+    from rushes.picture.yuv import layout
+    from rushes.stages import bokeh
+
+    yuv420 = layout("yuv420p")
+    yuv444 = layout("yuv444p10le")
+    assert yuv420 is not None and yuv444 is not None
+    monkeypatch.setattr(bokeh, "frame_workers", lambda: 6)
+    monkeypatch.setattr(bokeh.hardware, "mem_headroom_bytes", lambda: 64 * 2**30)
+    assert bokeh._pool_limits((1920, 1080), (960, 540), yuv420) == (6, 12)
+    assert bokeh._pool_limits((7680, 4320), (960, 540), yuv444) == (6, 1)
 
 
 def test_refine_alpha_keeps_a_dark_edge_the_matte_missed():
