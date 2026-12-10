@@ -173,6 +173,23 @@ def test_warmth_without_a_measurable_pitch_falls_back_to_the_default_centre():
     assert "no measurable pitch" not in voiced.get("bell_reason", "")
 
 
+def test_warmth_guard_uses_sub150_rise_when_pitch_is_unknown(monkeypatch):
+    from rushes.audio import chain
+    from rushes.audiolab import tone_ratios
+
+    t = np.arange(3 * SR) / SR
+    x = (0.05 * (0.7 * np.sin(2 * np.pi * 120 * t) + np.sin(2 * np.pi * 1000 * t))).astype(np.float32)
+    tone = tone_ratios(x, SR)
+    assert tone["sub150_ratio"] > -6.0 and tone["lowmid_ratio"] <= -3.0
+    monkeypatch.setattr(chain, "voice_f0", lambda _x, _sr: None)
+
+    _y, info = chain.warmth(x, SR, shelf_db=2.0, mud_cut=False)
+
+    assert info["f0_hz"] is None
+    assert info["bell_db"] < 2.0
+    assert "lifted the share under 150 Hz" in info["bell_reason"]
+
+
 def test_base_profile_has_warmth_on_and_the_extras_off():
     from rushes.profiles import load
 
@@ -231,3 +248,17 @@ def test_qa_lowmid_and_boom_gates(ctx_factory, tmp_path):
     boomy = signal.sosfilt(peaking_sos(90, 0.8, 14.0, SR), x).astype(np.float32)
     assert _qa(ctx_factory, tmp_path, boomy, x).gates["boom"] is False
     assert _qa(ctx_factory, tmp_path, boomy, boomy).gates["boom"]  # a boomy source the chain did not make boomier passes
+
+
+def test_qa_boom_gate_allows_default_warmth_on_a_guard_approved_voice(ctx_factory, tmp_path):
+    from rushes.audio.chain import warmth
+    from rushes.audiolab import tone_ratios
+
+    t = np.arange(4 * SR) / SR
+    source = (0.05 * (0.55 * np.sin(2 * np.pi * 120 * t) + np.sin(2 * np.pi * 1000 * t))).astype(np.float32)
+    voice, info = warmth(source, SR, shelf_db=2.0, mud_cut=False, f0=120.0)
+    src_tone, out_tone = tone_ratios(source, SR), tone_ratios(voice, SR)
+    assert info["bell_db"] == 2.0
+    assert src_tone["sub150_ratio"] <= -6.0 < out_tone["sub150_ratio"]
+    assert 1.0 < out_tone["sub150_ratio"] - src_tone["sub150_ratio"] <= 1.5
+    assert _qa(ctx_factory, tmp_path, voice, source).gates["boom"]

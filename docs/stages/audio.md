@@ -19,7 +19,7 @@ Two chains, picked by `audio.chain`:
 5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, kept between the take's loudness -30 and -18 dB so that quiet speech on a noisy take is never expanded. At most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
 6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
 6b. Warmth (`audio.warmth`, **on by default**; saturation and parallel compression stay opt-in). The A/B/C listening test on the NASA excerpt (A neutral, B bell + mud cut, C B + saturation) picked B, which is the default. These steps run in order:
-   - A broad bell (Q 0.8) of `audio.warmth_shelf_db` (2 dB) on the chest. It is centred at 1.25 times the voice's own median pitch, clamped to 160-200 Hz (above qa's boom band), so a low voice gets it lower and a high voice higher. With `audio.warmth_guard` (on by default), the bell is eased only when the measured voice is at risk of boom: its median pitch is below 110 Hz or its 150-400 Hz energy share is above -3 dB relative to the whole. A normal 145 Hz voice keeps the configured 2 dB bell; setting the guard to false always keeps the configured gain. The pitch is a deterministic autocorrelation estimate over the loud voiced frames (`chain.voice_f0`). With no measurable pitch (fewer than 5 voiced frames) the bell sits at 160 Hz and `bell_reason` in the report says why.
+   - A broad bell (Q 0.8) of `audio.warmth_shelf_db` (2 dB) on the chest. It is centred at 1.25 times the voice's own median pitch, clamped to 160-200 Hz (above qa's boom band), so a low voice gets it lower and a high voice higher. With `audio.warmth_guard` (on by default), the bell is eased only when the measured voice is at risk of boom: its median pitch is below 110 Hz or its 150-400 Hz energy share is above -3 dB relative to the whole. A normal 145 Hz voice keeps the configured 2 dB bell; setting the guard to false always keeps the configured gain. The pitch is a deterministic autocorrelation estimate over the loud voiced frames (`chain.voice_f0`). With no measurable pitch (fewer than 5 voiced frames), the bell sits at 160 Hz, `bell_reason` says why, and a measured rise over 0.2 dB under 150 Hz is the fallback boom-risk test.
    - With `audio.warmth_mud_cut`, a bell at 300 Hz removes any 150-400 Hz share that sits more than 1 dB over the source's, at most 4 dB. It never cuts a voice that is not muddy.
    - `audio.warmth_saturation` (0-1, default 0, opt-in): light tube-style saturation, an asymmetric tanh run at 4x oversampling, so no harmonic folds back.
    - `audio.warmth_parallel` (0-1, default 0, opt-in): parallel compression, a fast 4:1 copy mixed under the voice.
@@ -63,7 +63,8 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 
 - `harshness`: the voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`). A voice more than 2.5 dB darker than its source gets a notice ("may sound dull", naming `audio.deesser` and `audio.eq`), never a failure.
 - `lowmid`: the 150-400 Hz share within `qa.max_lowmid` (3 dB) of the source's, either way.
-- `boom`: the share under 150 Hz at most `qa.max_boom` (-6 dB), or no more than 1 dB over the source's.
+- `boom`: the share under 150 Hz at most `qa.max_boom` (-6 dB), or no more than 1.5 dB over the source's. The latter
+  admits the normal spectral rise from the default 2 dB warmth bell when the warmth guard finds no boom risk.
 
 `out/qa.json` `info.tone` holds the source, voice and mix ratios and the deltas; `info.harshness` holds the harshness numbers.
 

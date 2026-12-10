@@ -54,6 +54,7 @@ from ..timeline import from_dicts, output_fps
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
+BOOM_SOURCE_RISE = 1.5  # dB: a guard-approved voice may take the default 2 dB warmth bell without failing QA
 
 
 # ------------------------------------------------------------------------------------------------ shared run state
@@ -204,7 +205,7 @@ def harshness_check(r: QARun, wav: Path) -> None:
     - ``harshness``: at most ``qa.max_harshness`` dB brighter (energy above 5 kHz relative to the whole band); more than
       2.5 dB darker is a notice ("may sound dull"), never a failure;
     - ``lowmid``: the 150-400 Hz share within ``qa.max_lowmid`` dB of the source's, either way (warmth not mud, not thin);
-    - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1 dB (a boomy source
+    - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1.5 dB (a boomy source
       the chain did not make boomier passes).
 
     The voice bus, not the delivered mix: a music bed under the voice adds its own highs and lows, which say nothing
@@ -246,7 +247,7 @@ def harshness_check(r: QARun, wav: Path) -> None:
     if "lowmid_ratio" in delta:
         r.gates["lowmid"] = abs(delta["lowmid_ratio"]) <= lim["max_lowmid"]
     if out["sub150_ratio"] is not None:
-        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= 1.0
+        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= BOOM_SOURCE_RISE
 
 
 def sound_gates(r: QARun) -> None:

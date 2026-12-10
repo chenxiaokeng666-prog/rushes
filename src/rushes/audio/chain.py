@@ -454,7 +454,13 @@ def speech_leveller(
     control_active = active[np.minimum((times * sr).astype(int), len(active) - 1)]
     target[~control_active] = 0.0
     control = _rate_limited_gain(target, control_s)
-    gain = np.interp(np.arange(len(x)) / sr, times, control, left=0.0, right=0.0)
+    duration = len(x) / sr
+    inside = times < duration
+    gain = np.interp(
+        np.arange(len(x)) / sr,
+        np.concatenate(([0.0], times[inside], [duration])),
+        np.concatenate(([0.0], control[inside], [0.0])),
+    )
 
     # Anchor every phrase to 0 dB at both edges. The distance cap has exactly the same slope as the slew limiter, and
     # gain is identically zero outside confirmed timed phrases.
@@ -531,7 +537,8 @@ def warmth(
     """Body without boom or mud (on by default: ``audio.warmth``): a broad bell (Q 0.8) of ``shelf_db`` on the chest,
     centred at 1.25 x the voice's median f0 (``voice_f0``; 160-200 Hz; 160 with ``bell_reason`` recorded when there is
     no measurable pitch). With ``guard``, the bell is eased only for a voice under 110 Hz or whose 150-400 Hz share is
-    already above -3 dB; then, with ``mud_cut``, a
+    already above -3 dB; when pitch is unknown, a measured rise over 0.2 dB under 150 Hz is the fallback risk test.
+    Then, with ``mud_cut``, a
     bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
@@ -545,10 +552,13 @@ def warmth(
     lowmid = band_ratio(speech, sr, *LOWMID)
     low_voice = f0 is not None and f0 < BOOM_F0
     body_heavy = lowmid is not None and lowmid > BOOM_LOWMID
-    if guard and shelf_db and (low_voice or body_heavy):
+    rise = None
+    if guard and shelf_db and (f0 is None or low_voice or body_heavy):
         b0 = band_ratio(speech, sr, 0.0, BOOM_CUT)
         b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT)
         rise = b1 - b0 if b0 is not None and b1 is not None else None
+    unknown_pitch_rise = f0 is None and rise is not None and rise > BOOM_RISE
+    if guard and shelf_db and (low_voice or body_heavy or unknown_pitch_rise):
         eased = min(float(shelf_db), GUARDED_BELL_MAX)
         if rise is not None and rise > BOOM_RISE:
             eased = min(eased, float(shelf_db) * BOOM_RISE / rise)

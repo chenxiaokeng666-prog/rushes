@@ -125,6 +125,24 @@ def test_speech_leveller_rides_realistic_words_as_phrases_without_word_rate_modu
     assert np.max(np.abs(np.diff(within))) / 0.01 <= SPEECH_LEVEL_MAX_SLOPE + 0.5
 
 
+def test_speech_leveller_applied_gain_obeys_slope_at_phrase_and_audio_edges():
+    from rushes.audio.chain import SPEECH_LEVEL_MAX_SLOPE, speech_leveller
+
+    x, phrases = varied_speech(seed=70)
+    words = realistic_word_spans(phrases)
+    words[-1] = (words[-1][0], len(x) / SR)
+    y, info = speech_leveller(x, SR, words, target_lra=4.0)
+
+    # The leveller is a pure gain stage, so sample its actual applied gain every millisecond. This includes long
+    # unlevelled regions, both sides of every phrase boundary, and the final transition to unity at the audio edge.
+    step = round(0.001 * SR)
+    at = np.arange(0, len(x), step)
+    gain = 20 * np.log10(np.maximum(np.abs(y[at].astype(np.float64) / x[at]), 1e-12))
+    max_slope = np.max(np.abs(np.diff(gain))) / (step / SR)
+    assert max_slope <= SPEECH_LEVEL_MAX_SLOPE + 0.05
+    assert info["max_slope_db_s"] <= SPEECH_LEVEL_MAX_SLOPE + 0.05
+
+
 def test_speech_leveller_skips_music_without_word_timings(tmp_path):
     from rushes.audio.chain import finish, speech_leveller
 
