@@ -712,14 +712,16 @@ def build_subs(
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else soft}}}", "CapHalo" if glow else "Cap"
+        x = round(W * float(p["cx"])) if p and p.get("cx", 0.5) != 0.5 else (W // 2 if cx is None else cx)
+        return f"{{\\an2\\pos({x},{y}){blur if glow else soft}}}", "CapHalo" if glow else "Cap"
 
     ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
     acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
     txt_ass = ass_c((B.get("text_color") or "#FFFFFF").lstrip("#"))
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
-        lines = split_lines(c, C["max_chars"], C["lines"])
+        wrap = (placed[ci].get("wrap") if placed else None) or C["max_chars"]  # a cue narrowed beside a B-roll card
+        lines = split_lines(c, wrap, C["lines"])
         f0, f1 = frs[ci][0], frs[ci][1]
         pos, sty = at(ci)
         if C["style"] == "clean":
@@ -797,11 +799,19 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def broll_hidden(spans: list[dict]) -> list[tuple[float, float]]:
+def broll_hidden(spans: list[dict], fps: float | None = None) -> list[tuple[float, float]]:
     """Output intervals where a B-roll span hides the A-roll: its opaque part, inside the crossfades (``fade``), since
-    the face still shows through a fade."""
+    the face still shows through a fade. With ``fps`` (and the span's frames): the opaque frames of
+    ``rushes.broll.opaque_frames``, the same rule moves and bokeh use."""
+    from ..broll import opaque_frames  # noqa: PLC0415
+
     out = []
     for b in spans:
+        if fps and "f0" in b:
+            ab = opaque_frames(b, fps)
+            if ab:
+                out.append((ab[0] / fps, ab[1] / fps))
+            continue
         fade = float(b.get("fade") or 0.0)
         a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
         if z > a:
@@ -923,10 +933,23 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
-    hidden = broll_hidden(load_spans(ctx))
+    bspans = load_spans(ctx)
+    hidden = broll_hidden(bspans, fps)
+    pinned = [(float(b["out0"]), float(b["out1"])) for b in bspans]  # the B-roll is the content: captions stay low
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
+    rewrap = lambda ci, m: [" ".join(x[2] for x in ln) for ln in split_lines(chunks[ci], m, C["lines"])]  # noqa: E731
     placed = (
-        place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs, hidden=hidden), ovs, activity, C, W, H)
+        place_cues(
+            cue_list,
+            faces_in_output(analysis, pieces, segs=segs, hidden=hidden),
+            ovs,
+            activity,
+            C,
+            W,
+            H,
+            pinned=pinned,
+            rewrap=rewrap,
+        )
         if auto
         else None
     )
@@ -985,6 +1008,9 @@ def captions(ctx: Ctx) -> None:
                 "warnings": [p["warning"] for p in placed or [] if p.get("warning")],
                 "cues": [
                     {"t0": p["t0"], "t1": p["t1"], "baseline": p["baseline"], "style": p["style"], "box": list(p["box"])}
+                    | ({"cx": p["cx"]} if p.get("cx", 0.5) != 0.5 else {})
+                    | ({"wrap": p["wrap"]} if p.get("wrap") else {})
+                    | ({"over_broll": True} if p.get("pinned") else {})
                     for p in placed or []
                 ],
             },

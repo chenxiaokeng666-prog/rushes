@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.salience/1",
+  "title": "Sentence salience (work/salience.json)",
+  "description": "How much each kept sentence matters, written by plan for stages that act on what is said (camera moves, emphasis). Rules always; a model tier may pick sentences (source names who scored each). Keys are take sentence ids (work/sentences.json); cut sentences are left out.",
+  "type": "object",
+  "required": [
+    "schema",
+    "source",
+    "sentences"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.salience/1"
+    },
+    "source": {
+      "type": "string",
+      "description": "rules, or the model tier (local / hosted) when its picks were merged."
+    },
+    "why": {
+      "type": "string"
+    },
+    "dropped": {
+      "type": "array",
+      "description": "Model picks that failed validation (unknown id, score outside 0-1, unknown reason)."
+    },
+    "sentences": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "score",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "reason": {
+            "enum": [
+              "key_point",
+              "emphasis",
+              "number",
+              "punchline",
+              "turn",
+              "none"
+            ]
+          },
+          "cues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

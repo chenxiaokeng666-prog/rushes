@@ -1,4 +1,4 @@
-from rushes.stages.cut import build_pieces, merge_small, snap, timeline, validate
+from rushes.stages.cut import build_pieces, drop_slivers, merge_small, snap, timeline, validate
 from rushes.stages.retakes import flag_sentences
 from rushes.stages.transcribe import sentences_from_words
 
@@ -71,6 +71,27 @@ def test_snap_is_frame_accurate():
     snap(p, 30.0, 10.0)
     assert abs(p[0]["src0"] * 30 - round(p[0]["src0"] * 30)) < 1e-3 and abs(p[0]["src1"] * 30 - round(p[0]["src1"] * 30)) < 1e-3
     assert p[0]["src0"] <= 1.01 and p[0]["src1"] >= 2.019
+
+
+def test_sliver_with_a_whole_kept_word_grows_without_entering_cut_speech():
+    words = words_of([("yes", 0.92, 0.98)])
+    p = [{"src0": 0.9, "src1": 1.0, "sids": [0]}]
+    out = drop_slivers(p, words, 30.0, 2.0, forbidden=[(1.0334, 1.5)])
+    assert out == p and out[0]["src1"] - out[0]["src0"] >= 0.12
+    assert out[0]["src1"] <= 1.0334
+
+
+def test_exact_120ms_piece_at_25_and_50_fps_is_not_a_stutter():
+    # 0.12 s built from frame steps reads 0.11999999999999988 at 25/50 fps; it must pass both drop_slivers and validate
+    for fps in (25.0, 50.0):
+        src0, src1 = 1.04, 1.16  # src1 - src0 == 0.11999999999999988
+        words = words_of([("yes", src0 + 0.01, src1 - 0.01)])
+        p = [{"src0": src0, "src1": src1, "sids": [0]}]
+        out = drop_slivers(p, words, fps, 2.0)
+        assert out and out[0]["src1"] - out[0]["src0"] >= 0.12 - 1e-6
+        sents = sentences_from_words(words)
+        rej, _ = validate(out, words, {0}, sents, E)
+        assert not any("stutter" in r for r in rej), rej
 
 
 def test_short_piece_grows_but_never_into_cut_speech():

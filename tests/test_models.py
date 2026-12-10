@@ -201,13 +201,13 @@ def test_core_ids_are_the_flagged_permissive_entries(server):
     assert models.missing_core(reg) == ["toy"]
 
 
-def test_real_core_set_is_small_and_permissive():
+def test_real_core_set_is_permissive_and_under_420_mb():
     reg = models.load()
     core = models.core_ids(reg)
     assert {"yunet", "mediapipe-face-detector"} <= set(core)
     by_id = {m["id"]: m for m in reg}
     assert all(by_id[i]["tier"] == "core" and is_permissive(by_id[i]["licence"]) for i in core)
-    assert sum(f["size"] for i in core for f in by_id[i]["files"]) < 30e6
+    assert sum(f["size"] for i in core for f in by_id[i]["files"]) < 420e6  # 21 MB + the 378 MB filler aligner
 
 
 def test_fetch_reports_progress(server):
@@ -267,6 +267,46 @@ def test_doctor_names_the_core_fetch_command(server, monkeypatch, capsys):
     monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
     main(["doctor", "--json"])
     assert json.loads(capsys.readouterr().out)["data"]["core_models"]["missing"] == []
+
+
+def test_doctor_reports_filler_alignment_readiness(server, monkeypatch, capsys):
+    from rushes import align, hardware
+
+    caps = {"os": "Linux", "machine": "x86_64", "cpu_count": 4, "gpus": {}, "vulkan": False, "vaapi_device": None}
+    caps |= {"ffmpeg": {"present": True, "working_encoders": {}}, "onnxruntime_providers": [], "tools": {"ffmpeg": "/x"}}
+    caps |= {"python": {}, "node": ""}
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(align, "have_onnxruntime", lambda: False)
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    fa = env["data"]["filler_alignment"]
+    assert fa["ready"] is False and fa["model"] == align.MODEL_ID and "onnxruntime" in fa["problem"]
+    assert fa["fix"] == 'pip install "rushes[align]" && rushes models fetch --core'
+    assert any("filler cuts" in w and fa["fix"] in w for w in env["warnings"])  # talking-head removes fillers
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
+    main(["doctor"])
+    assert "filler cuts (word alignment): not ready" in capsys.readouterr().out
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(align, "readiness", lambda registry=None: None)
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert env["data"]["filler_alignment"] == {"ready": True, "model": align.MODEL_ID, "problem": None, "fix": None}
+    assert not any("filler cuts" in w for w in env["warnings"])
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
+    main(["doctor"])
+    assert "filler cuts (word alignment): ready" in capsys.readouterr().out
+
+
+def test_doctor_on_another_language_says_so_without_a_warning(tmp_path, monkeypatch):
+    from rushes import align
+    from rushes.cli import _filler_alignment
+    from rushes.profiles import Profile
+
+    monkeypatch.setattr(align, "have_onnxruntime", lambda: False)
+    prof = Profile(name="t", path=tmp_path / "t.toml", values={"transcribe.language": "de", "cut.fillers": "remove"})
+    data, warn = _filler_alignment(prof)
+    assert data["ready"] is False and "'de'" in data["problem"] and 'cut.fillers = "keep"' in data["fix"]
+    assert warn == []
 
 
 # ---------------------------------------------------------------------------------------------- a run that degrades

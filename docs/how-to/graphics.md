@@ -33,6 +33,7 @@ warns (a `notice` event with the fix) and skips the cards with the reason; `rush
 ```toml
 [graphics]
 enabled = true
+subscribe = true
 lower_third = { template = "lower-third/clean", at = "first_sentence", title = "Measuring a warming world", subtitle = "Part 2" }
 end_card = { template = "end-card/clean", title = "Thanks for watching", subtitle = "" }
 
@@ -46,6 +47,10 @@ end_card = { template = "end-card/clean", title = "Thanks for watching", subtitl
   `https://`). Each link appears at most once, at least `graphics.min_gap` seconds after the previous card; a mention
   that comes too soon waits for the next one.
 - **Chapter cards**: one at each chapter after the first (`graphics.chapter_cards`, off in `screen-tutorial`).
+- **Subscribe + bell**: `graphics.subscribe = true` adds one subtle, silent three-second click animation. It follows
+  the first salient sentence after 20% when `work/salience.json` is available, or a sentence end or pause near 30%,
+  and moves later to avoid B-roll and other graphics. It is skipped with a recorded reason if it cannot stay outside
+  the first and last 15 seconds. It never triggers a sound effect.
 - **End card**: over the last seconds while its template and title are set.
 
 Add a card at a specific sentence without touching the profile with `edits.json`:
@@ -73,6 +78,8 @@ Each card tries its template's anchors, best corner first, and takes the first t
 a face (from the analyze face track during the card's window) nor any box another stage registered (the camera
 overlay, earlier cards). A card with no clear box is skipped with the reason in `work/graphics.json`. Captions then
 choose a baseline clear of the cards, and qa's `overlay_captions` and `overlay_overlap` gates check the master.
+Every placed card, including the subscribe cue, is a vetoable review-pack decision with its placement reason. Graphic
+feedback can change `time` (output seconds) to move it while retaining the original decision anchor.
 
 Every template is linted before it is used: no remote references, the motion rules (eased arrivals and exits, short
 overlaps, limited travel and blur) and text contrast of at least 4.5:1.

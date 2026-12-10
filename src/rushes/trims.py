@@ -21,6 +21,9 @@ import numpy as np
 from .decision_id import decision_key, digest, ms
 
 KINDS = ("filler", "repeat", "false_start")
+ALIGN_LANGS = ("en",)  # languages the word aligner (rushes.align) has a model for: trims are cut only on aligned times
+# ctx.model_notices entry: this run already said why word-level trims stay in (transcribe, so cut does not repeat it)
+UNALIGNED_TOLD = "notice:word-trims-unaligned"
 
 # Pure filler sounds per language, letters collapsed ("ummm" -> "um"). Words with meaning ("like", "you know",
 # "basically") are not here: a profile adds them with cut.filler_words when a speaker leans on them.

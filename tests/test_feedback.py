@@ -251,6 +251,18 @@ def test_graphic_override_by_anchor():
     assert r3["applied"] == [] and r3["for_agent"]["unmapped"][0]["id"] == link["id"]
 
 
+def test_graphic_feedback_can_move_its_time():
+    p, ga = _fixed()
+    graphic = p["graphics"][0]
+    r = fb.apply(
+        p,
+        _doc({"id": graphic["id"], "action": "change", "time": 42.5}),
+        {},
+        graphics_anchors=ga,
+    )
+    assert {"kind": graphic["kind"], **ga[graphic["ref"]], "time": 42.5} in r["edits"]["graphics"]
+
+
 def test_overlay_maps_to_profile():
     p, ga = _fixed()
     o = p["overlays"][0]

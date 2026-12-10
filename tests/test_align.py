@@ -130,7 +130,7 @@ def test_align_mode(ctx_factory, monkeypatch):
     assert mode == "none" and ("not fetched" in why or "onnxruntime" in why)
     with pytest.raises(StageFailed):
         align_mode(ctx_factory(**{**base, "transcribe.align": "ctc"}), "whisper.cpp")
-    assert align_mode(ctx_factory(**{**want, "transcribe.language": "fi"}), "whisper.cpp")[1].startswith("no alignment model")
+    assert align_mode(ctx_factory(**{**want, "transcribe.language": "fi"}), "whisper.cpp")[1].startswith("no word aligner")
 
 
 @pytest.mark.slow
