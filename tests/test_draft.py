@@ -45,7 +45,8 @@ def test_draft_size_keeps_aspect_and_even(w, h, height):
     dw, dh = draft_size(w, h, height)
     assert dw % 2 == 0 and dh % 2 == 0 and dw >= 2
     assert dh == min(height, h) and dw <= max(w, 2)  # never larger than the full tier
-    assert abs(dw - w * dh / h) <= 1.0 + 1e-9  # the full tier's aspect, to the nearest even pixel
+    exact = w * dh / h
+    assert abs(dw - exact) <= 1.0 + 1e-9 or (dw == 2 and exact < 2)  # nearest even pixel; 2 px is the floor
 
 
 def test_draft_profile_turns_heavy_stages_off():
