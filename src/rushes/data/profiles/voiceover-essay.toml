@@ -1,5 +1,5 @@
-# voiceover-essay: narration over illustrative footage, with chapters and sparse emphasis instead of running captions.
-description = "Narrated video essay with illustrative footage, a chapter strip and sparse emphasis cards"
+# voiceover-essay: narration over illustrative footage, structured with chapters instead of running captions.
+description = "Narrated video essay with illustrative footage and a persistent current-chapter strip"
 extends = "base"
 platforms = ["youtube"]
 changelog = ["0.1: initial built-in profile from reference essay measurements"]
@@ -13,7 +13,7 @@ audio_track = "auto"
 
 [transcribe]
 language = "en"
-align = "ctc"              # word times anchor cards and early B-roll entrances
+align = "auto"             # use word alignment when available and keep ASR timings otherwise
 
 [retakes]
 enabled = true             # narration can contain false starts and editing directions
@@ -64,7 +64,7 @@ max_per_min = 2
 max_upscale = 1.12
 
 [captions]
-burn = false               # the master uses sparse emphasis cards, not running captions
+burn = false               # the chapter strip provides structure without running captions
 srt = true
 vtt = true
 # not built yet: mode = "emphasis"
@@ -92,8 +92,7 @@ chapter_cards = false      # the chapter strip replaces full cards
 lower_third = { template = "", at = "off", title = "", subtitle = "" }
 end_card = { template = "", title = "", subtitle = "" }
 hold = 3.0
-# not built yet: chapter_strip = true
-# not built yet: subscribe_nudge = "once"
+subscribe = true           # one quiet prompt after the essay has established its value
 
 [audio]
 chain = "voice"
@@ -137,7 +136,6 @@ max_pause = 1.2
 contact_sheet = true
 
 [package]
-category = "20"            # override for essays outside the default subject area
 llm = true
 title_max = 70
 

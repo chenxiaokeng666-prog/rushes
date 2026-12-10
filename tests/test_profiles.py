@@ -44,6 +44,17 @@ def test_narrated_builtin_profiles_resolve_from_base(name, capsys):
     assert "unknown key" not in capsys.readouterr().err
 
 
+def test_narrated_profiles_use_available_graceful_features():
+    news = P.load("news-explainer")
+    essay = P.load("voiceover-essay")
+    assert news.get("layout.enabled") is True
+    assert essay.get("transcribe.align") == "auto"
+    assert essay.get("chapters.strip") is True
+    assert essay.get("graphics.subscribe") is True
+    assert essay.get("package.category") == "22"
+    assert "emphasis" not in essay.get("description").lower()
+
+
 @pytest.mark.parametrize("name", BUILTINS)
 def test_builtin_profiles_default_to_no_move_sfx(name):
     prof = P.load(name)

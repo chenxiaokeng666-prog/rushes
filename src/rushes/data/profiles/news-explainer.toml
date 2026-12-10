@@ -1,7 +1,7 @@
 # news-explainer: a narrated news or analysis explainer led by designed visuals, with occasional presenter beats.
 description = "Narrated news or analysis explainer with source cards, diagrams and periodic presenter beats"
 extends = "base"
-changelog = ["0.1: initial built-in profile from reference explainer measurements"]
+changelog = ["0.1: initial built-in profile from reference explainer measurements", "0.2: presenter appearances use the layout stage"]
 
 [ingest]
 cam = "*cam*"              # the presenter take supplies the narration and occasional on-screen beats
@@ -37,22 +37,22 @@ transition_s = 0.3
 [camoverlay]
 enabled = false            # this format uses full-frame presenter beats rather than an overlay
 
-# not built yet: [layout]
-# not built yet: enabled = true
-# not built yet: share = 0.11
-# not built yet: share_band = 0.03
-# not built yet: first_beat_s = 45.0
-# not built yet: min_s = 3.0
-# not built yet: max_s = 7.5
-# not built yet: target_gap_s = 30.0
-# not built yet: spread = 1.0
-# not built yet: max_screen_s = 40.0
-# not built yet: min_screen_s = 6.0
-# not built yet: outro_share = 0.10
-# not built yet: close_beat = true
-# not built yet: transition = "crossfade"
-# not built yet: transition_s = 0.25
-# not built yet: face_height = 0.28
+[layout]
+enabled = true             # use the presenter full frame at selected beats when a separate screen picture exists
+share = 0.11
+share_band = 0.03
+first_beat_s = 45.0
+min_s = 3.0
+max_s = 7.5
+target_gap_s = 30.0
+spread = 1.0
+max_screen_s = 40.0
+min_screen_s = 6.0
+outro_share = 0.10
+close_beat = true
+transition = "crossfade"
+transition_s = 0.25
+face_height = 0.28
 
 [graphics]
 enabled = true
