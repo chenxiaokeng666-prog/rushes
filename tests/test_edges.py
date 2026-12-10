@@ -931,7 +931,7 @@ def test_cut_ends_on_the_last_complete_sentence_and_records_a_review(tmp_path):
     from rushes.stages.cut import build_edl
 
     spec = [("Hello", 2.0, 2.4), ("there", 2.5, 2.9), ("everyone.", 3.0, 3.6),
-            ("Here", 5.0, 5.3), ("is", 5.4, 5.5), ("the", 5.6, 5.7), ("second", 5.8, 6.2), ("point", 6.3, 6.9)]  # fmt: skip
+            ("Here", 5.0, 5.3), ("is", 5.4, 5.5), ("the", 5.6, 5.7), ("second", 5.8, 6.2), ("point", 6.3, 6.6), ("of", 6.7, 6.9)]  # fmt: skip
     ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 6.9)], 12.0)
     edl = build_edl(ctx)
     assert edl["kept_sentences"] == [0] and edl["tail_s"] >= 0.45
@@ -1018,3 +1018,30 @@ def test_review_pack_and_before_after_carry_the_master_offset(tmp_path):
     assert _master_offset(tmp_path, edl) == 0.5
     (tmp_path / "out" / "master.json").write_text(json.dumps({"intro_frames": 45}))
     assert _master_offset(tmp_path, edl) == 1.5
+
+
+def test_an_unpunctuated_sentence_followed_by_a_pause_is_complete():
+    # the NASA tail excerpt: the recogniser left the full stop out of "...longer time series", a fragment follows 0.9 s later
+    spec = [("It", 1.0, 1.2), ("is", 1.3, 1.5), ("done.", 1.6, 2.0), ("We", 5.0, 5.2), ("have", 5.3, 5.5), ("longer", 5.6, 5.9),
+            ("time", 6.0, 6.2), ("series", 6.3, 6.8), ("and", 8.2, 8.4), ("how", 8.5, 8.7), ("that", 8.8, 9.0)]  # fmt: skip
+    words = words_of(spec)
+    sents = [{"id": i, "w0": a, "w1": b} for i, (a, b) in enumerate([(0, 2), (3, 7), (8, 10)])]
+    assert edges.sentence_complete(sents, 1, words) is True
+    assert edges.incomplete_ending(sents, words, within=15.0, cut={2}) == []  # the dropped fragment is not the ending
+    # a preposition left hanging is not finished even with a pause after it
+    spec2 = [
+        *spec[:3],
+        ("We're", 5.0, 5.3),
+        ("seeing", 5.4, 5.7),
+        ("those", 5.8, 6.0),
+        ("impacts", 6.1, 6.4),
+        ("in", 6.5, 6.6),
+        ("heat", 7.5, 7.8),
+    ]
+    w2 = words_of(spec2)
+    s2 = [{"id": i, "w0": a, "w1": b} for i, (a, b) in enumerate([(0, 2), (3, 7), (8, 8)])]
+    assert edges.sentence_complete(s2, 1, w2) is False
+    assert edges.incomplete_ending(s2, w2, within=15.0, cut={2}) == [1]
+    # the last words of a recording count as ended when the source stays quiet after them
+    assert edges.sentence_complete(sents[:2], 1, words[:8], end_t=9.0) is True
+    assert edges.sentence_complete(sents[:2], 1, words[:8], end_t=7.0) is False

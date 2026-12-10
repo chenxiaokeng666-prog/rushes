@@ -172,6 +172,29 @@ def _complete(word: str) -> bool:
     return w.endswith((".", "?", "!")) and not w.endswith(("...", "…"))
 
 
+DANGLING = frozenset(
+    "a an the and but or so if of in on at to for with from by as than that which who whose is are was were be been "
+    "we i you he she it they my our your his her their its this these those not no into onto about over under".split()
+)  # a sentence that stops on one of these has not finished its thought, whatever the pause after it
+
+
+def sentence_complete(sents: list[dict], k: int, words: list[dict], end_t: float | None = None, min_gap: float = 0.4) -> bool:
+    """Did the sentence ``sents[k]`` end its thought? Terminal punctuation (not an ellipsis) says yes. The recogniser
+    often leaves the full stop out, so without one it counts as ended when its last word is not a dangling one ("in",
+    "of", "the" ...) and a pause of ``min_gap`` or more follows it (or, as the recording's last words, ``end_t`` lies that
+    far after it)."""
+    w = words[sents[k]["w1"]]
+    if _complete(w["w"]):
+        return True
+    txt = w["w"].rstrip().rstrip("\"')]")
+    if txt.endswith(("...", "\u2026")) or txt.strip(",;:-").lower() in DANGLING or txt.endswith((",", ";", ":", "-")):
+        return False
+    nxt = words[sents[k]["w1"] + 1] if sents[k]["w1"] + 1 < len(words) else None
+    if nxt is not None:
+        return nxt["t0"] - w["t1"] >= min_gap
+    return end_t is not None and end_t - w["t1"] >= 0.5
+
+
 def incomplete_ending(
     sents: list[dict],
     words: list[dict],
@@ -179,18 +202,23 @@ def incomplete_ending(
     within: float,
     keep: set[int] | frozenset[int] = frozenset(),
     cut: set[int] | frozenset[int] = frozenset(),
+    end_t: float | None = None,
 ) -> list[int]:
-    """Ids of the trailing kept sentences to drop so the edit ends on a complete sentence. The last kept sentence is
-    incomplete when its last word has no terminal punctuation (or only an ellipsis); if an earlier kept sentence with
-    terminal punctuation ends within ``within`` seconds of the last word, everything after it goes. With none in reach
-    (or ``within`` 0, or a trailing sentence named in ``keep``) nothing changes and ``edges_clean`` judges the ending."""
+    """Ids of the trailing kept sentences to drop so the edit ends on a complete sentence (``sentence_complete``: terminal
+    punctuation, or a finished thought followed by a pause). When the last kept sentence is incomplete and an earlier
+    complete one ends within ``within`` seconds of the last word, everything after it goes. With none in reach (or
+    ``within`` 0, or a trailing sentence named in ``keep``) nothing changes and ``edges_clean`` judges the ending."""
     live = [s for s in sents if s["id"] not in cut]
-    if within <= 0 or not live or _complete(words[live[-1]["w1"]]["w"]):
+    if within <= 0 or not live:
         return []
-    end_t = words[live[-1]["w1"]]["t1"]
+    pos = {s["id"]: k for k, s in enumerate(sents)}
+    done = [sentence_complete(sents, pos[s["id"]], words, end_t) for s in live]
+    if done[-1]:
+        return []
+    end_t1 = words[live[-1]["w1"]]["t1"]
     for k in range(len(live) - 2, -1, -1):
-        if _complete(words[live[k]["w1"]]["w"]):
-            if end_t - words[live[k]["w1"]]["t1"] > within:
+        if done[k]:
+            if end_t1 - words[live[k]["w1"]]["t1"] > within:
                 return []
             tail = [s["id"] for s in live[k + 1 :]]
             return [] if any(i in keep for i in tail) else tail

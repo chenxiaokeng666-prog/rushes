@@ -551,7 +551,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
             cut.add(sid)
     if eng == "words":  # never end mid-sentence when a complete sentence is in reach
         trimmed = edgelib.incomplete_ending(
-            sents, words, within=float(ctx.p("cut.end_complete_within_s", 0)), keep=keep_ids, cut=cut
+            sents, words, within=float(ctx.p("cut.end_complete_within_s", 0)), keep=keep_ids, cut=cut, end_t=ing["duration"]
         )
         if trimmed:
             last = next(x for x in sents if x["id"] == trimmed[-1])
