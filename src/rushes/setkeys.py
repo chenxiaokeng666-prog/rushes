@@ -136,6 +136,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "captions.candidates",
         "captions.busy",
         "captions.halo_above",
+        "intro.place",
         # render size and the working files
         "render.width",
         "render.height",

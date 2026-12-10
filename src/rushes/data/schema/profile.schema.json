@@ -1454,6 +1454,20 @@
     }
    }
   },
+  "intro": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "place": {
+     "type": "string",
+     "description": "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+     "enum": [
+      "start",
+      "after_hook"
+     ]
+    }
+   }
+  },
   "render": {
    "type": "object",
    "additionalProperties": false,

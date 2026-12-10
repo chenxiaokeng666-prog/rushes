@@ -72,6 +72,7 @@
  "graphics.min_gap",
  "graphics.subscribe",
  "ingest.audio_track",
+ "intro.place",
  "matte.enabled",
  "moves.max_per_min",
  "moves.max_upscale",
