@@ -178,9 +178,9 @@ def package(ctx: Ctx) -> None:
     title_why = scored[0]["source"]
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
     B = ctx.profile.section("brand_values")
-    mj = ctx.o("master.json")
-    master = read_artifact(mj, "master") if mj.exists() else None  # the master's own timeline
-    chapters = master_chapters(edl, master)
+    # master time from the EDL's plan (work/edl.json master_offset_s / master_tail_s), never from out/master.json: under the
+    # DAG package can run beside render, and a previous run's master.json would be stale; qa checks the master against the plan
+    chapters = master_chapters(edl)
     desc = describe(P["description"], lead, chapters, B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or [])
     proper = ctx.p("lint.proper") or {}
     for k, v in proper.items():
@@ -253,7 +253,7 @@ def package(ctx: Ctx) -> None:
         "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(ctx.p("publish.paid_placement"))},
         "playlist": ctx.p("publish.playlist") or None,
         "chapters": chapters,
-        "runtime": master_runtime(edl, master),
+        "runtime": master_runtime(edl),
     }
     write_artifact(ctx.o("meta.json"), "meta", meta)
     ctx.o("description.txt").write_text(title + "\n\n" + desc + "\n")

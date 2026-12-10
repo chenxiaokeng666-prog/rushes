@@ -147,7 +147,9 @@ def audio_offset_ms(ref: Path, delivered: Path, skip_s: float = 0.0) -> float | 
 def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     """Seconds of intro at the head of the master (0 without bumpers), or why the offset cannot be measured."""
     if master_json.get("intro_place") == "after_hook":
-        return 0.0
+        # the sting sits inside the edit's timeline (measured from the opening hook); what is in front of the edit is the
+        # held lead-in picture alone, silent, and it is always skipped
+        return int(master_json.get("intro_frames") or 0) / float(fps)
     if not master_json.get("bumper_frames"):
         return 0.0
     if "intro_frames" not in master_json:

@@ -1245,3 +1245,46 @@ def test_sting_in_the_timeline_and_a_lead_in_beat_share_one_master_offset(tmp_pa
     assert "sting.mp4" in text and text.count("AX       AA/V") == len(edl["pieces"]) + 1
     first = text.splitlines()[3].split()
     assert first[-2] == f"00:00:{int(off):02d}:{round((off % 1) * 30):02d}"
+
+
+# ------------------------------------------------------------------ rev 5: sting + lead hold in QA, package from the plan
+
+
+def test_audio_offset_skips_the_lead_hold_with_an_after_hook_sting(tmp_path):
+    import soundfile as sf
+
+    from rushes.stages.qa import audio_offset_ms, audio_offset_skip
+
+    fps, sr = 30.0, 16000
+    rng = np.random.default_rng(1)
+    voice = (0.3 * rng.standard_normal(sr * 6)).astype(np.float32)
+    hold = np.zeros(int(sr * 0.7667), dtype=np.float32)  # the held lead-in picture is silent
+    sf.write(tmp_path / "ref.wav", voice, sr)
+    sf.write(tmp_path / "out.wav", np.concatenate([hold, voice]), sr)
+    mj = {"intro_place": "after_hook", "bumper_frames": 23 + 45, "intro_frames": 23, "timeline_intro_frames": 45}
+    skip = audio_offset_skip(mj, fps)
+    assert skip == pytest.approx(23 / fps)
+    off = audio_offset_ms(tmp_path / "ref.wav", tmp_path / "out.wav", skip_s=skip)
+    assert off is not None and abs(off) <= 500.0 / fps  # within the gate's tolerance
+    assert audio_offset_skip({"intro_place": "after_hook", "bumper_frames": 45, "intro_frames": 0}, fps) == 0.0
+    assert audio_offset_skip({"bumper_frames": 0}, fps) == 0.0
+
+
+def test_package_takes_master_time_from_the_plan_not_a_previous_master():
+    import inspect
+
+    from rushes.stages import package
+
+    src = inspect.getsource(package.package)
+    assert 'ctx.o("master.json")' not in src and '"master"' not in src  # no read of a master the DAG may not have rendered yet
+    from rushes.timeline import master_chapters, master_runtime
+
+    edl = {
+        "out_fps": 30.0,
+        "runtime": 20.0,
+        "master_offset_s": 0.7667,
+        "master_tail_s": 0.5,
+        "chapters": [{"t": 4.0, "title": "a"}],
+    }
+    assert master_chapters(edl)[0]["t"] == pytest.approx(4.0 + 0.7667, abs=1 / 30)
+    assert master_runtime(edl) == pytest.approx(20.0 + 0.7667 + 0.5, abs=1 / 30)
