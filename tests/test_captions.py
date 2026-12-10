@@ -1,4 +1,8 @@
-from rushes.stages.captions import STOP, bare, chunk_words, cue_end, output_words
+import pytest
+
+from rushes.stages.captions import STOP, bare, chunk_words, cue_end, cue_times, output_words
+
+from .conftest import has_ffmpeg
 
 
 def mk(text, start=0.0, step=0.3):
@@ -24,8 +28,10 @@ def test_pause_breaks_chunk():
 def test_cues_never_overlap():
     ws = mk("one two three four five six seven eight nine ten eleven twelve thirteen.", step=0.2)
     chunks = chunk_words(ws, 12, 1)
+    times = cue_times(chunks)
     for i in range(len(chunks) - 1):
-        assert cue_end(chunks, i) <= chunks[i + 1][0][0]
+        assert cue_end(chunks, i) == times[i][1] < times[i + 1][0]  # 30 chars/s: minimums push the next cue, never overlap
+    assert any("late" in f for *_, f in times)
 
 
 def test_output_words_map_and_capitalise():
@@ -53,8 +59,8 @@ def test_cue_records_carry_their_source_word_range():
     ow = output_words(words, pieces)
     idx = source_indices(words, pieces)
     assert idx == [0, 2, 3] and len(idx) == len(ow)
-    chunks = chunk_words(ow, 6, 1)
-    recs = cue_records(chunks, idx, 6, 1)
+    chunks = chunk_words(ow, 9, 1)  # "Hello big" fits a 9-char line; "world." does not join it
+    recs = cue_records(chunks, idx, 9, 1)
     assert [(r["w0"], r["w1"]) for r in recs] == [(0, 2), (3, 3)]  # word 1 was cut: the first cue skips it
     assert (
         recs[0]["text"] == "Hello big"
@@ -62,3 +68,51 @@ def test_cue_records_carry_their_source_word_range():
         and recs[0]["t0"] == ow[0][0]
         and recs[-1]["t1"] == cue_end(chunks, 1)
     )
+
+
+def _hl_cfg(**kw):
+    cap = {"style": "highlight", "max_chars": 18, "lines": 1, "size": 0.12, "position": 0.6, "outline": 0.035}
+    cap.update(kw)
+    return {"captions": cap, "brand": {"accent_color": "#FFD400", "text_color": "#FFFFFF"}}
+
+
+def _hl_events():
+    from rushes.stages.captions import build_subs
+
+    ws = [[0.0, 0.4, "Wide"], [0.5, 0.9, "mmm"], [1.0, 1.4, "line."]]
+    return build_subs([ws], _hl_cfg(), 640, 360)
+
+
+def test_highlight_never_uses_bold():
+    subs = _hl_events()
+    assert len(subs) == 3
+    for ev in subs:
+        assert "\\b1" not in ev.text and "\\b0" not in ev.text
+        assert "\\1c&H0000D4FF&" in ev.text  # the active word: accent colour (ASS is BGR)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_highlight_line_width_identical_across_states(tmp_path):
+    """Render each highlight state with libass and measure the lit box: a colour-only highlight never moves the line."""
+    import subprocess
+
+    import numpy as np
+
+    subs = _hl_events()
+    ass = tmp_path / "hl.ass"
+    subs.save(str(ass))
+    boxes = []
+    for ev in subs:
+        t = (ev.start + ev.end) / 2000
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=25:d=2", "-ss", f"{t:.3f}"]
+            + ["-vf", f"ass={ass}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        g = np.frombuffer(raw, np.uint8).reshape(360, 640)
+        cols = np.where((g > 40).any(axis=0))[0]
+        rows = np.where((g > 40).any(axis=1))[0]
+        assert cols.size and rows.size
+        boxes.append((int(cols[0]), int(cols[-1]), int(rows[0]), int(rows[-1])))
+    assert len(set(boxes)) == 1, boxes
