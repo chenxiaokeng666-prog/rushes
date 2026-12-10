@@ -32,7 +32,7 @@ test('without capabilities.signoff, Hands-on is off: a tap explains, and the run
   await expect(on).toHaveAttribute('aria-disabled', 'true');
   await on.click({ force: true }); // aria-disabled: Playwright would wait; a real tap reaches it
   await expect(page.getByText(/Hands-on needs a newer serve/)).toBeVisible();
-  await expect(page.getByRole('radio', { name: 'Guided' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('radio', { name: 'Hands-off' })).toHaveAttribute('aria-checked', 'true'); // the default
   await page.evaluate(() => localStorage.setItem('rushes.autonomy', 'hands-on')); // chosen on a newer serve earlier
   await page.reload();
   await expect(page.getByRole('radio', { name: 'Guided' })).toHaveAttribute('aria-checked', 'true');
