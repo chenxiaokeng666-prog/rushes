@@ -7,6 +7,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from rushes.artifacts import read_artifact
 from rushes.cli import main
 from rushes.media import count_frames
 from rushes.pipeline import Ctx, load_state, run
@@ -26,6 +27,10 @@ def test_sample_take_end_to_end(sample_run):
     assert 0 < sample_run.seconds <= budget, f"sample take took {sample_run.seconds:.1f} s (budget {budget:.0f} s)"
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
+    tone = qa["info"]["tone"]
+    boom = tone["voice"]["sub150_ratio"] <= tone["limits"]["max_boom"] or tone["delta"]["sub150_ratio"] <= 1.0
+    bell = read_artifact(out / "work" / "audio.json", "audio")["stages"]["warmth"]["bell_db"]
+    assert qa["gates"]["boom"] and boom, {"bell_db": bell, "tone": tone}
     edl = json.loads((out / "work" / "edl.json").read_text())
     schema = Path(__file__).resolve().parents[1] / "src" / "rushes" / "data" / "schema" / "artifacts" / "edl.json"
     jsonschema.validate(edl, json.loads(schema.read_text()))

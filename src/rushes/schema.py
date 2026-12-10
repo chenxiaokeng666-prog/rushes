@@ -426,11 +426,33 @@ SPEC: dict[str, dict[str, tuple]] = {
             "the spectrum passes untouched. (audio.deess is the simple chain's.)",
             {},
         ),
+        "level_lra": (
+            F,
+            "voice chain: slow VAD-gated gain riding before the compressor, toward this speech-only LRA in LU; "
+            "timed words up to 0.5 s apart share a phrase ride, gain is capped at +-6 dB, and untimed audio is never "
+            "ridden. 0 = off; 3-5 = on (4 is a natural, even spoken-voice target).",
+            {"anyOf": [{"const": 0}, {"minimum": 3, "maximum": 5}]},
+        ),
+        "air_db": (
+            F,
+            "voice chain: optional high shelf at 10 kHz after the de-esser, lifting air above 10 kHz without lifting "
+            "2-5 kHz presence. 0 = off; 1-2 dB = on.",
+            {"anyOf": [{"const": 0}, {"minimum": 1, "maximum": 2}]},
+        ),
         "warmth": (
             B,
             "voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "
-            "the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
-            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy.",
+            "the voice's own median pitch (160-200 Hz; 160 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
+            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom "
+            "gates keep it from turning boxy or boomy.",
+            {},
+        ),
+        "warmth_guard": (
+            B,
+            "voice chain, with audio.warmth: measure the tentative chest bell and ease it when the voice is at risk of "
+            "boom: its median pitch is below 110 Hz, its 150-400 Hz share is above -3 dB, its source or tentative "
+            "sub-150 Hz share exceeds qa.max_boom, or the tentative rise exceeds QA's 1 dB source allowance. false "
+            "always keeps the configured warmth_shelf_db.",
             {},
         ),
         "warmth_shelf_db": (
