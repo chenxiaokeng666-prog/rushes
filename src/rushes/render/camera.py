@@ -132,6 +132,29 @@ def unzoom_region(region, s: float, cx: float, cy: float) -> tuple[float, float,
     return x0 + x / s, y0 + y / s, w / s, h / s
 
 
+def moved_box(box, segs: list[Seg], f: int) -> list[float] | None:  # noqa: ANN001
+    """A face box (normalised to the source picture) as output frame ``f`` shows it after the moves, clipped to the
+    frame; None when the move crops it away. Without a move on ``f`` it is the box itself."""
+    s, cx, cy = transform_at(segs, f)
+    if s == 1.0:
+        return [float(v) for v in box[:4]]
+    x, y, w, h = zoom_box(box, s, cx, cy)
+    x0, y0, x1, y1 = max(0.0, x), max(0.0, y), min(1.0, x + w), min(1.0, y + h)
+    return [x0, y0, x1 - x0, y1 - y0] if x1 > x0 and y1 > y0 else None
+
+
+def cover_region(region, segs: list[Seg]) -> tuple[float, float, float, float]:  # noqa: ANN001
+    """The source area a fixed output region (normalised to the moved picture) can show over the moves: the union of
+    the region without a move and under each move's first and last frame (scale and centre are monotonic per move)."""
+    rs = [tuple(float(v) for v in region[:4])]
+    for g in segs:
+        for f in (g.f0, g.f1 - 1):
+            rs.append(unzoom_region(region, *transform_at([g], f)))
+    x0, y0 = min(r[0] for r in rs), min(r[1] for r in rs)
+    x1, y1 = max(r[0] + r[2] for r in rs), max(r[1] + r[3] for r in rs)
+    return x0, y0, x1 - x0, y1 - y0
+
+
 def _num(v: float) -> str:
     return f"{float(v):.9g}"
 

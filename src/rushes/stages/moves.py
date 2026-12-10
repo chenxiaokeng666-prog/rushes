@@ -73,6 +73,24 @@ def decoded_size(ing: dict) -> tuple[int, int]:
     return (h, w) if int(ing.get("rotation") or 0) % 180 == 90 else (w, h)
 
 
+def load_segments(ctx: Ctx) -> list:
+    """The camera moves of work/moves.json as renderer segments (``rushes.render.camera.Seg``): empty without the
+    file, with ``moves.style = off`` or when nothing was placed."""
+    f = ctx.w("moves.json")
+    if not f.exists():
+        return []
+    return M.segments(read_artifact(f, "moves").get("moves") or [])
+
+
+def moves_input(ctx: Ctx) -> list:
+    """``[work/moves.json]`` for the input list of a stage that follows the moves (render, camoverlay, captions,
+    graphics) when it places a move, else nothing: ``moves.style = off`` leaves those keys as they were."""
+    try:
+        return [ctx.w("moves.json")] if load_segments(ctx) else []
+    except Exception:  # noqa: BLE001 - a broken artifact is reported when the stage reads it
+        return [ctx.w("moves.json")]
+
+
 def moves_gates(doc: dict) -> tuple[dict, dict]:
     """qa's picture-layer gates on work/moves.json (nothing to check when the style is off)."""
     if doc.get("style") == "off":

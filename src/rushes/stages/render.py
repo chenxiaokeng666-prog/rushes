@@ -19,7 +19,6 @@ from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
 from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
-from ..picture.moves import segments as move_segments
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
 from ..render.camera import Seg
@@ -35,6 +34,7 @@ from ..render.compose import (
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
+from .moves import load_segments, moves_input
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
 MAX_RUNS = 8  # pieces (open decoders) per window part
@@ -46,23 +46,15 @@ def load_overlays(ctx: Ctx) -> list[dict]:
 
 
 def load_moves(ctx: Ctx) -> list[Seg]:
-    """The camera moves of work/moves.json as renderer segments (empty without the file, with ``moves.style = off``
-    or when nothing was placed)."""
-    f = ctx.w("moves.json")
-    if not f.exists():
-        return []
-    return move_segments(read_artifact(f, "moves").get("moves") or [])
+    """The camera moves of work/moves.json as renderer segments (``stages.moves.load_segments``)."""
+    return load_segments(ctx)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json"]
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
-    try:  # keyed on moves.json only when it places a move: moves.style = off leaves the render key as it was
-        if load_moves(ctx):
-            fixed.append("moves.json")
-    except Exception:  # noqa: BLE001 - a broken artifact is reported when the stage reads it
-        fixed.append("moves.json")
+    fixed += [p.name for p in moves_input(ctx)]  # only when a move is placed: off leaves the render key as it was
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
