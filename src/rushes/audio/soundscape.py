@@ -517,11 +517,12 @@ def music_bed(
         bed[s0:s1] += (lane * g[:, None]).astype(np.float32)
         rec["gain_db"] = round(gains[r["chosen"]], 2)
         info["runs"].append(rec)
-    gaps = word_gaps(words, runtime)
-    head = (0.0, min(XFADE_MAX, gaps[0][1] if words else 1.5))
-    if words and head[1] < 0.2:
-        head = (0.0, 0.2)
-    tail0 = max(gaps[-1][0] if words else runtime - 1.5, runtime - 3.0)
+    # the head fade ends at the first word, the tail fade starts after the last (from the words themselves: an edit
+    # that opens or closes on a word has no gap there)
+    first = min((float(a) for a, _ in words), default=1.5)
+    last = max((float(b) for _, b in words), default=runtime - 1.5)
+    head = (0.0, max(0.2, min(XFADE_MAX, first)))
+    tail0 = max(last, runtime - 3.0)
     tail = (min(tail0, runtime - 0.2), runtime)
     kh, kt = round(head[1] * sr), round((tail[1] - tail[0]) * sr)
     bed[:kh] *= _ramp(kh, True)[:, None] ** 2

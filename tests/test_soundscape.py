@@ -432,3 +432,13 @@ def test_a_track_not_made_to_loop_gets_a_seam_crossfade():
     slope = np.abs(np.diff(y)).max()
     assert raw > 5 * slope  # the plain tile steps at the seam
     assert jumps.max() <= slope * 1.5  # the crossfade does not (equal power on a correlated tone: at most +3 dB)
+
+
+def test_an_edit_that_opens_and_closes_on_words_still_fades(pack):
+    """Words from 0.0 to the very end (no gap at either edge, none between): the head and tail fades still exist."""
+    dur = 70.0
+    words = [(round(i * 0.5, 3), round(i * 0.5 + 0.5, 3)) for i in range(140)]
+    _, bed, info, _ = _bed_for(pack, dur, words)
+    kinds = [f["kind"] for f in info["fades"]]
+    assert kinds[0] == "in" and kinds[-1] == "out"
+    assert info["fades"][0]["t1"] == 0.2 and abs(bed[0]).max() < 1e-3
