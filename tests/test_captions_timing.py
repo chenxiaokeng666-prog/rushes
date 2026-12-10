@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from rushes.stages.captions import Reading, build_subs, chunk_words, cue_times, flash_frames
+from rushes.stages.captions import Reading, build_subs, chunk_words, cue_frames, cue_times, flash_frames
 
 from .conftest import has_ffmpeg
 
@@ -118,6 +118,26 @@ def speech(draw, slow=False, cut=False, min_dur=0.01):
     return ws, cuts, runtime
 
 
+DENSE_WORDS = ["so", "it", "works", "watch", "this", "click", "here", "then", "save", "now", "okay", "really", "absolutely"]
+
+
+@st.composite
+def dense_speech(draw):
+    """Fast talk cut tight: words 0.08-0.25 s, gaps 0-0.05 s, most of them sentence ends, and up to every gap a cut
+    (the review's failing shape for the lateness cap)."""
+    n = draw(st.integers(2, 50))
+    ws, t = [], draw(st.floats(0, 1))
+    for _ in range(n):
+        w = draw(st.sampled_from(DENSE_WORDS)) + ("." if draw(st.integers(0, 9)) < 7 else "")
+        dur = draw(st.floats(0.08, 0.25))
+        ws.append([round(t, 3), round(t + dur, 3), w])
+        t += dur + draw(st.sampled_from([0.0, 0.02, 0.05]))
+    ratio = draw(st.sampled_from([0.0, 0.3, 0.6, 1.0]))
+    gaps = [round((a[1] + b[0]) / 2, 3) for a, b in zip(ws, ws[1:])]
+    cuts = [c for c in gaps if draw(st.floats(0, 1)) < ratio]
+    return ws, cuts, round(ws[-1][1] + draw(st.sampled_from([0.0, 0.05, 0.35])), 3)
+
+
 def shown(ev_start_ms, ev_end_ms, fps):
     """First and last frame a libass event shows on: ffmpeg's ass filter renders frame k at its time in whole
     milliseconds (truncated), and an event shows while start <= t < end."""
@@ -171,6 +191,26 @@ def test_every_cue_within_bounds(e, shape, fps, gap):
     rules = Reading(fps=fps, gap_frames=gap)
     chunks = chunk_words(ws, *shape, rules=rules, cuts=cuts, runtime=runtime)
     _check_bounds(ws, chunks, cue_times(chunks, rules, runtime), rules, runtime)
+
+
+@settings(max_examples=300, deadline=None)
+@given(dense_speech(), st.sampled_from([(32, 1), (18, 2)]), st.sampled_from([23.976, 29.97, 60.0, 25.0]))
+def test_dense_speech_keeps_every_bound(e, shape, fps):
+    """Dense speech with many cuts: the lateness cap, the flash floor and the gaps all hold, and a cue wraps past
+    ``lines + 1`` rows only when no split of it can be shown (words a frame or two apart, none fitting together)."""
+    from rushes.stages.captions import split_lines
+
+    ws, cuts, runtime = e
+    rules = Reading(fps=fps)
+    chunks = chunk_words(ws, *shape, rules=rules, cuts=cuts, runtime=runtime)
+    _check_bounds(ws, chunks, cue_times(chunks, rules, runtime), rules, runtime)
+    late_f = math.floor(rules.max_late_s * fps + 1e-6)
+    for (f0, _, _), c in zip(cue_frames(chunks, rules, runtime), chunks):
+        assert f0 <= round(c[0][0] * fps) + late_f  # hard, to the frame
+    for c in chunks:
+        rows = split_lines(c, *shape)
+        if len(rows) > shape[1] + 1:  # the last resort: consecutive words too close to show apart
+            assert any(round(b[0] * fps) - round(a[0] * fps) < rules.gap_frames + flash_frames(fps) for a, b in zip(c, c[1:]))
 
 
 @settings(max_examples=200, deadline=None)
@@ -334,7 +374,7 @@ def test_caption_timing_lint_catches_late_and_past_the_end():
 
 def test_qa_fails_late_and_past_runtime_and_reports_fast_share(ctx_factory):
     from rushes.artifacts import write_artifact
-    from rushes.stages.qa import caption_timing_gate
+    from rushes.stages.qa import caption_fast_notice, caption_timing_gate
 
     keys = {"captions.min_duration": 0.83, "captions.max_duration": 7.0, "captions.max_cps": 17.0}
     ctx = ctx_factory(**keys, **{"captions.min_gap_frames": 2, "captions.max_late": 0.25})
@@ -350,7 +390,43 @@ def test_qa_fails_late_and_past_runtime_and_reports_fast_share(ctx_factory):
     fast = {"t0": 2.0, "t1": 3.0, "text": "x" * 30, "w0": 2, "w1": 2, "word_t0": 2.0, "flags": ["fast"]}
     write_artifact(ctx.w("captions.json"), "captions", {"chunks": 2, "lint": [], "cues": [good, fast]})
     ok, info = caption_timing_gate(ctx, 30.0, 10.0)
-    assert ok and info["caption_fast_share"] == 0.5
+    assert ok and info["caption_fast_share"] == 0.5  # fast is a warning, never a failure
+    note = caption_fast_notice(info, 17.0)
+    assert note.startswith("captions: 1 caption (first at 2.0s) is on screen for less time than it takes to read")
+    assert caption_fast_notice({"caption_fast": [], "caption_fast_count": 0}, 17.0) is None
+
+
+def test_lint_exempts_the_one_cue_of_an_edit_shorter_than_a_flash():
+    from rushes.lint import MIN_FLASH_S, caption_timing
+
+    whole = [{"t0": 0.0, "t1": 0.167, "text": "Hi.", "flags": ["short", "fast"]}]  # a 0.187 s edit at 30 fps: 5 frames
+    assert caption_timing(whole, 0.83, 7.0, 17.0, 2 / 30, runtime=0.187) == []
+    assert any("flashes" in e for e in caption_timing(whole, 0.83, 7.0, 17.0, 2 / 30, runtime=1.0))
+    part = [{"t0": 0.033, "t1": 0.167, "text": "Hi.", "flags": ["short", "fast"]}]  # not the whole edit: still a flash
+    assert any("flashes" in e for e in caption_timing(part, 0.83, 7.0, 17.0, 2 / 30, runtime=0.187))
+    assert MIN_FLASH_S == 0.25
+    rules = Reading(fps=30.0)  # and the stage gives such an edit exactly that one whole cue
+    ws = [[0.0, 0.15, "Hi."]]
+    chunks = chunk_words(ws, 32, 1, rules=rules, runtime=0.187)
+    ((t0, t1, flags),) = cue_times(chunks, rules, 0.187)
+    assert caption_timing([{"t0": t0, "t1": t1, "text": "Hi.", "flags": flags}], 0.83, 7.0, 17.0, 2 / 30, runtime=0.187) == []
+
+
+@settings(max_examples=150, deadline=None)
+@given(dense_speech(), st.sampled_from([23.976, 29.97, 30.0, 60.0]))
+def test_shorts_dense_speech_wraps_at_most_one_extra_row(e, fps):
+    """Shorts (18 chars x 2 rows) on dense speech: a forced merge wraps onto a third row at most, unless its words
+    are too close to be shown apart at all; every cue is in bounds, and a cue too short for its text is flagged."""
+    from rushes.stages.captions import split_lines
+
+    ws, cuts, runtime = e
+    rules = Reading(fps=fps)
+    chunks = chunk_words(ws, 18, 2, rules=rules, cuts=cuts, runtime=runtime)
+    times = cue_times(chunks, rules, runtime)
+    _check_bounds(ws, chunks, times, rules, runtime)
+    for c in chunks:
+        if len(split_lines(c, 18, 2)) > 3:
+            assert any(round(b[0] * fps) - round(a[0] * fps) < rules.gap_frames + flash_frames(fps) for a, b in zip(c, c[1:]))
 
 
 def test_min_duration_above_max_duration_is_a_profile_error():

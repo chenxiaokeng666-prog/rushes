@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from rushes import review_pack as rp
 from rushes.artifacts import SCHEMA_DIR
 from rushes.review_pack import Anchors, caption_cues, decision_key, ms, pack
-from rushes.stages.captions import chunk_words, cue_records, output_words, source_indices
+from rushes.stages.captions import Reading, chunk_words, cue_records, output_words, source_indices
 from rushes.stages.cut import place, snap
 from rushes.timeline import from_dicts, to_output, to_take
 
@@ -1010,3 +1010,56 @@ def test_sample_run_changed_cut_changes_only_its_ids(sample_run, capsys):
     away = lambda p: [c["id"] for c in p["captions"] if not lo <= c["src"] <= hi]  # noqa: E731
     assert away(a) == away(b) and len(away(a)) > 3
     assert not any(x["stale"] for x in b["captions"] + b["chapters"])  # cut and captions re-ran
+
+
+TRIM_WORDS = ["so", "it", "works", "watch", "this", "click", "here", "then", "save", "now", "okay", "really", "absolutely"]
+
+
+@st.composite
+def cut_takes(draw):
+    """Output words of a jump-cut edit, normal or dense speech (words 0.08-0.25 s, gaps 0-0.05 s, mostly sentence
+    ends), with cuts at a share of the gaps over 0.1 s: the shapes that sit on the reading rules' thresholds."""
+    dense = draw(st.booleans())
+    ws, t = [], draw(st.floats(0, 0.5))
+    for i in range(draw(st.integers(2, 50))):
+        dur = draw(st.floats(0.08, 0.25) if dense else st.floats(0.12, 0.6))
+        end = draw(st.integers(0, 9)) < (7 if dense else 2)
+        ws.append([round(t, 3), round(t + dur, 3), draw(st.sampled_from(TRIM_WORDS)) + ("." if end else ""), i])
+        gaps = [0.0, 0.02, 0.05] if dense else [0.0, 0.02, 0.05, 0.1, draw(st.floats(0, 0.8))]
+        t += dur + draw(st.sampled_from(gaps))
+    idx = [i for i in range(len(ws) - 1) if ws[i + 1][0] - ws[i][1] > 0.1]
+    assume(idx)
+    share = draw(st.sampled_from([0.2, 0.5, 1.0]))
+    cuts = sorted(draw(st.permutations(idx))[: max(1, int(len(idx) * share))])
+    return ws, cuts
+
+
+@settings(max_examples=300, deadline=None)
+@given(cut_takes(), st.sampled_from([24000 / 1001, 30000 / 1001, 25.0, 60.0]), st.sampled_from([(32, 1), (18, 2)]), st.data())
+def test_trimming_a_cut_regroups_captions_only_at_that_cut(e, fps, shape, data):
+    """Trim the piece before one cut by 1-2 frames (every later word moves; output words are re-rounded to the
+    millisecond): only the cues at that cut can change their first word (their review-pack id): the cue holding the
+    last word before the cut, the one after it, and the one after that (a cue the cut's own cue had to give way to)."""
+    ws, cuts = e
+    rules = Reading(fps=fps)
+    j = data.draw(st.integers(0, len(cuts) - 1), label="cut")
+    d = data.draw(st.sampled_from([1, 2]), label="frames") / fps
+    k = cuts[j]
+    cut_t = [round((ws[i][1] + ws[i + 1][0]) / 2, 3) for i in cuts]
+    assume(cut_t[j] - ws[k][1] >= d + 0.01)  # the trim takes silence, not the word
+    rt = round(ws[-1][1] + 0.35, 3)
+    moved = [[round(w[0] - (d if w[3] > k else 0), 3), round(w[1] - (d if w[3] > k else 0), 3), w[2], w[3]] for w in ws]
+    a = chunk_words(ws, *shape, rules=rules, cuts=cut_t, runtime=rt)
+    b = chunk_words(moved, *shape, rules=rules, cuts=[c - (d if n >= j else 0) for n, c in enumerate(cut_t)], runtime=rt - d)
+
+    def at_cut(chunks):
+        i = next(n for n, c in enumerate(chunks) if c[-1][3] >= k)
+        return {c[0][3] for c in chunks[i : i + 3]}
+
+    changed = {c[0][3] for c in a} ^ {c[0][3] for c in b}
+    assert changed <= at_cut(a) | at_cut(b), (
+        sorted(changed),
+        k,
+        [[c[0][3], c[-1][3]] for c in a],
+        [[c[0][3], c[-1][3]] for c in b],
+    )

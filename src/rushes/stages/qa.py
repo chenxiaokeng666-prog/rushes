@@ -43,7 +43,7 @@ from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure
-from ..lint import caption_timing, lint_text
+from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
@@ -241,6 +241,7 @@ def caption_timing_gate(ctx: Ctx, fps: float, runtime: float | None = None) -> t
         max_late=float(p("max_late", 0.25)),
         runtime=runtime,
         frame_s=1 / fps,
+        min_flash_s=MIN_FLASH_S,
     )
     flagged = lambda f: [c for c in cues if f in (c.get("flags") or [])]  # noqa: E731
     cps = lambda c: round(len(str(c["text"]).replace("\n", " ")) / max(c["t1"] - c["t0"], 1e-3), 1)  # noqa: E731
@@ -250,8 +251,23 @@ def caption_timing_gate(ctx: Ctx, fps: float, runtime: float | None = None) -> t
         "caption_late": [{"t0": c["t0"], "late_s": round(c["t0"] - c.get("word_t0", c["t0"]), 3)} for c in flagged("late")][:20],
         "caption_short": [{"t0": c["t0"], "dur": round(c["t1"] - c["t0"], 3)} for c in flagged("short")][:20],
         "caption_fast_share": round(len(flagged("fast")) / len(cues), 3) if cues else 0.0,
+        "caption_fast_count": len(flagged("fast")),
     }
     return not errs, info
+
+
+def caption_fast_notice(info: dict, max_cps: float) -> str | None:
+    """The plain-language warning for cues flagged ``fast`` (``caption_timing_gate`` info), or None."""
+    n = int(info.get("caption_fast_count") or 0)
+    if not n:
+        return None
+    first = info["caption_fast"][0]["t0"]
+    return (
+        f"captions: {n} caption{'s' if n > 1 else ''} (first at {first:.1f}s) {'are' if n > 1 else 'is'} on screen for "
+        f"less time than it takes to read at {max_cps:g} characters a second, because the speech there is faster than "
+        "that. They stay in sync with the voice instead of falling behind; tighten the wording or slow that part down "
+        "if it matters."
+    )
 
 
 def edit_gates(r: QARun) -> None:
@@ -275,6 +291,8 @@ def edit_gates(r: QARun) -> None:
     ok, tinfo = caption_timing_gate(ctx, r.fps, float(r.edl.get("runtime") or 0.0) or None)
     r.info.update(tinfo)
     r.gates["caption_timing"] = ok
+    if note := caption_fast_notice(tinfo, float(ctx.p("captions.max_cps", 17.0))):
+        r.notices.append(note)  # a warning, never a failure: the speech itself outruns the reading speed
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     r.info["lint_hard"], r.info["lint_soft"] = hard, soft

@@ -31,6 +31,7 @@ from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
+from ..lint import MIN_FLASH_S
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
@@ -49,7 +50,7 @@ def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | froz
     """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces),
     except the words a word-level trim removed (the EDL's ``trimmed_words``)."""
     words = [w for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed] if trimmed else words
-    ow = [[round(t0, 3), round(t1, 3), w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]
+    ow = [[t0, t1, w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]  # to the microsecond (timeline)
     for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
             w[2] += "."
@@ -84,7 +85,10 @@ class Reading:
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
-MIN_FLASH_S = 0.25  # no cue is ever shown shorter than this (s), even one flagged short: anything shorter is a flash
+# Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
+# 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
+# sits exactly on a threshold (a 0.5 s pause, a 1.2 s gap) is decided the same way before and after the shift.
+EPS_T = 1e-5
 
 
 def flash_frames(fps: float) -> int:
@@ -131,7 +135,7 @@ def _need_f(chars: int, r: Reading) -> int:
 
 
 def _too_long(c: list[list], r: Reading) -> bool:
-    return len(c) > 1 and (c[-1][1] + r.hold_s - c[0][0] > r.max_s or len(_txt(c)) / r.max_cps > r.max_s)
+    return len(c) > 1 and (c[-1][1] + r.hold_s - c[0][0] > r.max_s + EPS_T or len(_txt(c)) / r.max_cps > r.max_s)
 
 
 def _split_point(c: list[list]) -> int:
@@ -177,8 +181,10 @@ def fit_reading(
       would start too late, or a cue would still flash. A cut trimmed by a frame regroups captions only in that
       degenerate case (phrases a few frames apart across the cut), where it must.
 
-    A forced merge that does not fit ``lines`` rows wraps onto extra rows for that cue only (``split_lines``), each row
-    still within ``max_chars``: readable and in sync, rather than a flash or a late cue."""
+    A forced merge may wrap onto one extra row (``lines + 1``) for that cue only, each row still within ``max_chars``.
+    Past that the phrases stay separate cues (the later one starts up to ``max_late_s`` late) or, across a cut, the
+    pair is re-split at another word; a cue that then cannot hold its text at ``max_cps`` is flagged ``fast``. Only
+    when no split can be shown at all (phrases a frame or two apart) does a cue wrap onto more rows."""
     out: list[list[list]] = []
     todo = list(chunks)
     while todo:
@@ -190,55 +196,89 @@ def fit_reading(
             out.append(c)
     mid = lambda w: (w[0] + w[1]) / 2  # noqa: E731
     across = lambda a: any(mid(out[a][-1]) < c <= mid(out[a + 1][0]) for c in cuts)  # noqa: E731
+    # a cue whose words straddle a cut: its window to the next cue moves when that cut is trimmed, so it never asks
+    # for a merge either (it gives way, ``cue_frames``)
+    spans = lambda a: any(mid(out[a][0]) < c <= mid(out[a][-1]) for c in cuts)  # noqa: E731
     room = (r.gap_frames + flash_frames(r.fps) + 1) / r.fps
+    wrap = max(lines, 1) + 1
     i = 0
     while i + 1 < len(out):  # inside a piece: no room for a readable cue and the gap before the next cue
-        if not across(i) and out[i + 1][0][0] - out[i][0][0] < room - 1e-6:
-            out[i : i + 2] = [out[i] + out[i + 1]]
+        m = out[i] + out[i + 1]
+        free = not across(i) and not spans(i)
+        if free and out[i + 1][0][0] - out[i][0][0] < room - EPS_T and fits(m, max_chars, wrap):
+            out[i : i + 2] = [m]
             continue
         i += 1
-    _merge_unshowable(out, r, runtime)
 
     def short(i: int) -> bool:
-        if i + 1 >= len(out) or across(i):
-            return False  # the last cue extends freely; a cue before a cut gives way rather than merges
+        if i + 1 >= len(out) or across(i) or spans(i):
+            return False  # the last cue extends freely; a cue before or over a cut gives way rather than merges
         room = out[i + 1][0][0] - out[i][0][0] - r.gap_frames / r.fps
-        return room < max(r.min_s, len(_txt(out[i])) / r.max_cps) - 1e-9
+        return room < max(r.min_s, len(_txt(out[i])) / r.max_cps) - EPS_T
 
     def can_merge(a: int) -> bool:
         m = out[a] + out[a + 1]
-        gap_ok = out[a + 1][0][0] - out[a][-1][1] <= MERGE_GAP and not across(a)
+        gap_ok = out[a + 1][0][0] - out[a][-1][1] <= MERGE_GAP + EPS_T and not across(a)
         return gap_ok and fits(m, max_chars, lines) and not _too_long(m, r)
 
     i = 0
     while i < len(out):
         if short(i):
-            cands = [(out[a + 1][0][0] - out[a][-1][1], a) for a in (i - 1, i) if 0 <= a < len(out) - 1 and can_merge(a)]
+            pause = lambda a: round(out[a + 1][0][0] - out[a][-1][1], 4)  # noqa: E731  (us jitter never flips the pick)
+            cands = [(pause(a), a) for a in (i - 1, i) if 0 <= a < len(out) - 1 and can_merge(a)]
             if cands:
                 a = min(cands)[1]
                 out[a : a + 2] = [out[a] + out[a + 1]]
                 i = max(a - 1, 0)  # the merged cue (and the one before it) are re-checked
                 continue
         i += 1
+    _merge_unshowable(out, r, runtime, max_chars, wrap)  # last: every earlier step can change a cue's length
     return out
 
 
-def _merge_unshowable(out: list[list[list]], r: Reading, runtime: float | None) -> None:
-    """Merge, in place, each cue ``cue_frames`` can only show as a flash or by starting the next one too late (across
-    a cut or at the end of the edit), with its neighbour, until every cue can be shown."""
+def _violation(out: list[list[list]], r: Reading, runtime: float | None) -> int | None:
+    """A cue ``cue_frames`` can show only late (more than ``max_late_s`` after its first word) or as a flash: the
+    first such cue of the forward pass, else (the runtime walk-back moved cues earlier to end by the runtime) the last
+    cue the walk-back squeezed to a flash, where the crowding at the end starts."""
     late_f = max(0, math.floor(r.max_late_s * r.fps + 1e-6))
-    floor_f = flash_frames(r.fps)
-    if runtime is not None:
-        floor_f = min(floor_f, max(1, math.floor(runtime * r.fps + 1e-6)))
-    while len(out) > 1:
-        fs = cue_frames(out, r, runtime)
-        bad = next((k for k, (f0, _, _) in enumerate(fs) if k and f0 > round(out[k][0][0] * r.fps) + late_f), None)
-        if bad is None:
-            flash = [k for k, (f0, f1, _) in enumerate(fs) if f1 - f0 < floor_f]
-            if not flash:
-                return
-            bad = max(flash[0], 1)
-        out[bad - 1 : bad + 1] = [out[bad - 1] + out[bad]]
+    flash_f = flash_frames(r.fps)
+    for k, (f0, f1, _) in enumerate(cue_frames(out, r)):
+        if (k and f0 > round(out[k][0][0] * r.fps) + late_f) or f1 - f0 < flash_f:
+            return k
+    if runtime is None:
+        return None
+    floor_f = min(flash_f, max(1, math.floor(runtime * r.fps + 1e-6)))
+    bad = [k for k, (f0, f1, _) in enumerate(cue_frames(out, r, runtime)) if f1 - f0 < floor_f]
+    return bad[-1] if bad else None
+
+
+def _merge_unshowable(out: list[list[list]], r: Reading, runtime: float | None, max_chars: int, wrap: int) -> None:
+    """Fix, in place, each cue ``cue_frames`` can only show late or as a flash (a cue after a cut, a run of fast
+    phrases, the end of the edit): merge it into the cue before when that fits ``wrap`` rows, else move the boundary
+    between the two to the latest word that can be shown, else (phrases a frame or two apart) merge it whatever the
+    rows. Each step merges two cues or moves the first problem later, so the loop ends."""
+    for _ in range(4 * len(out) + 8):
+        k = _violation(out, r, runtime)
+        if k is None or len(out) < 2:
+            return
+        k = max(k, 1)
+        u = out[k - 1] + out[k]
+        if fits(u, max_chars, wrap):
+            out[k - 1 : k + 1] = [u]
+            continue
+        for j in range(len(out[k - 1]) - 1, 0, -1):  # the later cue starts a word earlier each time
+            a, b = u[:j], u[j:]
+            if fits(a, max_chars, wrap) and fits(b, max_chars, wrap):
+                trial = out[: k - 1] + [a, b] + out[k + 1 :]
+                v = _violation(trial, r, runtime)
+                if v is None or v > k:
+                    out[:] = trial
+                    break
+        else:
+            out[k - 1 : k + 1] = [u]
+    while len(out) > 1 and (k := _violation(out, r, runtime)) is not None:  # bounded above: merge whatever the rows
+        k = max(k, 1)
+        out[k - 1 : k + 1] = [out[k - 1] + out[k]]
 
 
 def cue_frames(
@@ -394,6 +434,9 @@ def chunk_words(
     output length)."""
     lim = max_chars * lines
     txt = lambda c: " ".join(x[2] for x in c)
+    # a pause across a cut is the editor's, not the speaker's: it never ends a phrase, so trimming that cut by a frame
+    # cannot regroup the rest of the sentence (review-pack caption ids)
+    cut_between = lambda a, b: any((a[0] + a[1]) / 2 < c <= (b[0] + b[1]) / 2 for c in cuts)  # noqa: E731
     ok = lambda c: fits(c, max_chars, lines)  # noqa: E731
     chunks: list[list[list]] = []
     cur: list[list] = []
@@ -404,7 +447,7 @@ def chunk_words(
         brk = (
             nxt is None
             or re.search(r"[.?!;:]$", w[2])
-            or (nxt[0] - w[1] > rules.pause_s)
+            or (nxt[0] - w[1] > rules.pause_s + EPS_T and not cut_between(w, nxt))
             or (w[2].endswith(",") and len(t) >= 12)
         )
         if not brk and nxt and (len(t + " " + nxt[2]) > lim or not ok(cur + [nxt])):
