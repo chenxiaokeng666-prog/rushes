@@ -83,7 +83,7 @@ terminal event and that it starts only after its dependencies' terminal events. 
 (`rushes.schedule/1`) holds the live per-stage lane, state, `waits_on`, start and end; `rushes status --json` (and so
 `GET /api/takes/{take}/status`) adds `lane` and `waits_on` to every stage, for the GUI to draw lanes.
 
-### What the graph gives (Jordan's examples, all checked by tests on the derived graph)
+### What the graph gives (the owner's examples, all checked by tests on the derived graph)
 - analyze and transcribe both need only ingest: they start together right after it.
 - package reads the transcript through the EDL itself (it no longer needs captions' `words_out.json`) and the plan; it
   no longer waits for `out/qa.json`. thumbnails need the analysis, the package copy, the EDL, the words and the scan's
