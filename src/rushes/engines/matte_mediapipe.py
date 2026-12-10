@@ -93,11 +93,12 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
     # so which instance segments a frame never changes its result.
     import queue  # noqa: PLC0415
     from contextlib import ExitStack  # noqa: PLC0415
+    from dataclasses import replace  # noqa: PLC0415
 
     with ExitStack() as stack:
-        from ..compute import thread_count  # noqa: PLC0415
+        from ..compute import split, thread_count  # noqa: PLC0415
 
-        parallel = thread_count(ctx.threads)
+        parallel, pipeline_threads = split((1, 2), total=thread_count(ctx.threads))
         free: queue.Queue = queue.Queue()
         for _ in range(parallel):
             free.put(stack.enter_context(vision.ImageSegmenter.create_from_options(opts)))
@@ -116,7 +117,8 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
             return levels(1.0 - first if name == "multiclass" else first)
 
         model = Model(run=infer, parallel=parallel)
-        return run_matte(req, ctx, model, work_width=INFER_WIDTH, in_size=lambda w, h: low_size((w, h), INFER_WIDTH))
+        pipeline_ctx = replace(ctx, threads=pipeline_threads)
+        return run_matte(req, pipeline_ctx, model, work_width=INFER_WIDTH, in_size=lambda w, h: low_size((w, h), INFER_WIDTH))
 
 
 @mediapipe_matte.prober

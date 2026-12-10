@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # ------------------------------------------------------------------------------------------------- globs
 
@@ -126,6 +126,9 @@ class Placement:
     lane: str
     mem_gb: float = 0.0
     free: bool = False
+    cost: int = 1
+    threads: int = 0
+    mem_per_thread_gb: float = 0.0
 
 
 @dataclass
@@ -140,6 +143,7 @@ def lane_kind(lane: str) -> str:
 
 
 PLACEMENT_SAY_S = 1.0  # a placement slower than this (a remote probe) shows as waiting on "placement"
+PLACEMENT_BATCH_S = 0.02  # coalesce ordinary fast placements before dividing the finite CPU share
 
 
 class Executor:
@@ -163,6 +167,7 @@ class Executor:
         *,
         slots: Callable[[str], int] = lambda lane: 1,
         budget_gb: float = float("inf"),
+        budget_threads: int | None = None,
         serial: bool = False,
         on_state: Callable[[str, str, Placement | None, list[str]], None] | None = None,
         missing: Callable[[str, set[str]], list[str]] | None = None,
@@ -175,6 +180,7 @@ class Executor:
         self.run_one = run_one
         self.slots = slots
         self.budget_gb = budget_gb
+        self.budget_threads = None if budget_threads is None else max(1, int(budget_threads))
         self.serial = serial
         self.on_state = on_state or (lambda *a: None)
         self.missing = missing or (lambda n, waiting_for: sorted(waiting_for))
@@ -216,17 +222,48 @@ class Executor:
                     self._say(n, "cancelled", None, sorted(d for d in self.deps[n] if self.state[d] != "done"))
                     changed = True
 
-    def _admit(self, pl: Placement) -> str | None:
+    def _admit(self, pl: Placement, running: Mapping[str, Placement] | None = None) -> str | None:
         """None when ``pl`` may start now, else what it waits for (``slot:<lane>`` or ``memory``)."""
         if pl.free:
             return None
-        busy = [p for p in self._running.values() if not p.free]
+        busy = [p for p in (running or self._running).values() if not p.free]
         if sum(1 for p in busy if p.lane == pl.lane) >= max(1, int(self.slots(pl.lane))):
             return f"slot:{pl.lane}"
+        if self.budget_threads is not None and sum(p.threads for p in busy) + max(1, pl.threads) > self.budget_threads:
+            return "compute"
         used = sum(p.mem_gb for p in busy)
         if busy and used + pl.mem_gb > self.budget_gb:
             return "memory"
         return None
+
+    def _claim(self, pl: Placement, threads: int) -> Placement:
+        if self.budget_threads is None or pl.free:
+            return pl
+        n = max(1, int(threads))
+        mem = pl.mem_gb + max(0, n - 1) * max(0.0, pl.mem_per_thread_gb)
+        return replace(pl, threads=n, mem_gb=mem)
+
+    def _allocate(self, candidates: list[tuple[str, Placement]]) -> list[tuple[str, Placement]]:
+        """Give a concurrently admitted batch the unclaimed CPU tokens, weighted by placement cost."""
+        if self.budget_threads is None:
+            return candidates
+        from .compute import split  # local: scheduling policy, never stage output identity
+
+        free = [(n, p) for n, p in candidates if p.free]
+        used = sum(p.threads for p in self._running.values() if not p.free)
+        available = max(1, self.budget_threads - used)
+        chosen = [(n, p) for n, p in candidates if not p.free]
+        if not chosen:
+            return free
+        while chosen:
+            shares = split(tuple(max(1, p.cost) for _, p in chosen), total=available)
+            claimed = [(n, self._claim(p, share)) for (n, p), share in zip(chosen, shares, strict=True)]
+            busy = [p for p in self._running.values() if not p.free]
+            total_mem = sum(p.mem_gb for p in busy) + sum(p.mem_gb for _, p in claimed if not p.free)
+            if (not busy and len(claimed) == 1) or total_mem <= self.budget_gb:
+                return [*free, *claimed]
+            chosen.pop()
+        return free
 
     def _placement(self, name: str) -> Placement:
         if name not in self._placed:
@@ -268,6 +305,7 @@ class Executor:
     def _run_serial(self) -> Outcome:
         for n in self.names:
             pl = self._placement(n)
+            pl = self._claim(pl, self.budget_threads or 1)
             self.state[n] = "running"
             self._say(n, "running", pl, [])
             ok = bool(self.run_one(n, pl))
@@ -305,6 +343,8 @@ class Executor:
                 if not pending and not self._running and not self._moving:
                     break
                 started = False
+                candidates: list[tuple[str, Placement]] = []
+                provisional = dict(self._running)
                 for n in pending:
                     waiting_for = {d for d in self.deps[n] if self.state[d] != "done"}
                     if waiting_for:
@@ -317,10 +357,23 @@ class Executor:
                             self._say(n, "waiting", None, ["placement"])
                         continue
                     pl = self._placed[n]
-                    why = self._admit(pl)
+                    minimal = self._claim(pl, 1)
+                    why = self._admit(minimal, provisional)
                     if why is not None:
                         self._say(n, "waiting", pl, [why])
                         continue
+                    candidates.append((n, pl))
+                    provisional[n] = minimal
+                young_placements = [
+                    started_at
+                    for n, started_at in self._placing.items()
+                    if self.state[n] == "pending" and time.monotonic() - started_at < PLACEMENT_BATCH_S
+                ]
+                if candidates and not self._running and young_placements:
+                    left = min(PLACEMENT_BATCH_S - (time.monotonic() - started_at) for started_at in young_placements)
+                    self._cv.wait(max(0.001, left))
+                    continue
+                for n, pl in self._allocate(candidates):
                     self.state[n] = "running"
                     self._running[n] = pl
                     self._say(n, "running", pl, [])
@@ -352,6 +405,7 @@ class Executor:
                 return
             self._running.pop(name)
             self._moving.add(name)
+            pl = self._claim(pl, cur.threads or 1)
             self._cv.notify_all()
             try:
                 while True:

@@ -41,7 +41,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.matte import PREROLL_S, TAIL_CLONE
 from ..events import tick
-from ..frame_pool import ordered_frame_pipeline
+from ..frame_pool import frame_workers, ordered_frame_pipeline
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.skin import (
@@ -247,13 +247,17 @@ def _read(cmd: list[str], n: int, what: str):  # noqa: ANN202
                     log(f"skin: decode of {what}: {msg[-300:]}")
 
 
-def _decode(rush: Path, f0: int, f1: int, fps: float, colour, pix: str, size: tuple[int, int]):  # noqa: ANN001, ANN202
+def _decode(rush: Path, f0: int, f1: int, fps: float, colour, pix: str, size: tuple[int, int], threads_: int = 1):  # noqa: ANN001, ANN202
     """RGB frames ``[f0, f1)`` of the rush conformed to ``fps``, converted with the source's matrix and range and the
     accurate flags (what the mask and the retouch see)."""
     w, h = size
     seek, vf = _vf(fps, f0, f1, rgb_in_filter(colour.matrix, colour.src_range, pix))
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(rush), "-map", "0:v:0", "-an", "-vf", vf]
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-"]
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads_)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), *seek, "-i", str(rush), "-map", "0:v:0", "-an"]
+    cmd += ["-filter_threads", str(filt), "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(f1 - f0)]
+    cmd += ["-threads", str(enc), "-f", "rawvideo", "-"]
     dt = np.uint16 if pix == "rgb48le" else np.uint8
     for buf in _read(cmd, w * h * 3 * np.dtype(dt).itemsize, rush.name):
         yield np.frombuffer(buf, dt).reshape(h, w, 3)
@@ -275,31 +279,42 @@ def _frame_bytes(ypix: str, size: tuple[int, int]) -> int:
     return sum(h * w for h, w in _plane_shapes(ypix, size)) * (2 if depth > 8 else 1)
 
 
-def _decode_yuv(src: Path, f0: int, f1: int, fps: float | None, colour, ypix: str, size: tuple[int, int]):  # noqa: ANN001, ANN202
+def _decode_yuv(src: Path, f0: int, f1: int, fps: float | None, colour, ypix: str, size: tuple[int, int], threads_: int = 1):  # noqa: ANN001, ANN202
     """YUV planes of frames ``[f0, f1)``: of the rush through the same conform as `_decode` (``fps`` given), or of a
     written piece as stored (``fps`` None). Planar ``yuv_layout(ypix)``, range kept (no matrix step)."""
     planar = yuv_layout(ypix)[0]
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads_)
     keep = f"scale=in_range={colour.src_range}:out_range={colour.src_range}:flags={SWS_FLAGS},format={planar}"
     if fps is None:
-        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(src), "-map", "0:v:0", "-an"]
-        cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", planar, "-"]
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), "-i", str(src), "-map", "0:v:0", "-an"]
+        cmd += ["-filter_threads", str(filt), "-fps_mode", "passthrough", "-threads", str(enc)]
+        cmd += ["-f", "rawvideo", "-pix_fmt", planar, "-"]
     else:
         seek, vf = _vf(fps, f0, f1, keep)
-        cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(src), "-map", "0:v:0", "-an", "-vf", vf]
-        cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-"]
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), *seek, "-i", str(src)]
+        cmd += ["-map", "0:v:0", "-an", "-filter_threads", str(filt), "-vf", vf, "-fps_mode", "passthrough"]
+        cmd += ["-frames:v", str(f1 - f0), "-threads", str(enc), "-f", "rawvideo", "-"]
     for buf in _read(cmd, _frame_bytes(ypix, size), src.name):
         yield _planes(buf, ypix, size)
 
 
-def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, ypix: str, kind: str, err) -> subprocess.Popen:  # noqa: ANN001
+def _encoder(
+    dst: Path, size: tuple[int, int], fps: float, colour, ypix: str, kind: str, err, threads_: int = 1
+) -> subprocess.Popen:  # noqa: ANN001
     """FFV1 (or ``kind``) from raw planar YUV on stdin; stderr into the open file ``err`` (never a pipe)."""
     w, h = size
     r = fps_rational(fps)
     enc = mezzanine_encoder(kind, ypix)
+    from ..compute import split  # noqa: PLC0415
+
+    filt, encode = split((1, 1), total=threads_)
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", yuv_layout(ypix)[0], "-s", f"{w}x{h}"]
     cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
     # tag the frames themselves: an untagged input with tagged output options makes ffmpeg convert the colours
-    cmd += ["-vf", colour.setparams(colour.src_range), *enc.cargs, "-pix_fmt", enc.pix_fmt or ypix]
+    cmd += ["-filter_threads", str(filt), "-vf", colour.setparams(colour.src_range), *enc.cargs]
+    cmd += ["-threads", str(encode), "-pix_fmt", enc.pix_fmt or ypix]
     cmd += ["-colorspace", colour.space, "-color_primaries", colour.primaries, "-color_trc", colour.trc]
     cmd += ["-color_range", colour.src_range, "-an", str(dst)]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
@@ -359,13 +374,19 @@ def splice(
     return out, (box, ~reach, (cx0, cy0, cx1, cy1), ~creach)
 
 
-def _outside_changed(written: Path, rush: Path, s0: int, frames: int, fps: float, fmt: dict, keeps: list) -> int:
+def _outside_changed(
+    written: Path, rush: Path, s0: int, frames: int, fps: float, fmt: dict, keeps: list, threads_: int = 1
+) -> int:
     """Samples of the written piece, decoded, that differ from the source decode where the splice kept the source
     (everywhere on frames without a change; outside the grown mask on the others)."""
     size, colour, ypix = fmt["size"], fmt["colour"], fmt["ypix"]
+    from ..compute import split  # noqa: PLC0415
+
+    written_threads, source_threads = split((1, 1), total=threads_)
     bad = n = 0
     pairs = zip(
-        _decode_yuv(written, 0, frames, None, colour, ypix, size), _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size)
+        _decode_yuv(written, 0, frames, None, colour, ypix, size, written_threads),
+        _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, source_threads),
     )
     for (a, b), keep in zip(pairs, keeps, strict=False):
         n += 1
@@ -490,6 +511,10 @@ def _retouch_piece(
     """Retouch one piece's frames into ``dst`` with a landmarker fresh for this piece (``models[0]`` makes one, so
     the pixels never depend on which pieces ran before); returns its record (frames with a face, measurements)."""
     new_landmarker, segmenter = models
+    from ..compute import split  # noqa: PLC0415
+
+    budget = frame_workers(workers, reserve=0)
+    frame_threads, rgb_threads, yuv_threads, encode_threads = split((3, 1, 1, 1), total=budget)
     size, colour, pix, ypix, kind = fmt["size"], fmt["colour"], fmt["pix"], fmt["ypix"], fmt["kind"]
     full = 65535.0 if pix == "rgb48le" else 255.0
     tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
@@ -499,12 +524,12 @@ def _retouch_piece(
     n = faces = 0
     landmarker = new_landmarker()
     with tempfile.TemporaryFile() as err:
-        proc = _encoder(tmp, size, fps, colour, ypix, kind, err)
+        proc = _encoder(tmp, size, fps, colour, ypix, kind, err, encode_threads)
         assert proc.stdin is not None
         try:
             frames_in = zip(
-                _decode(rush, s0, s0 + frames, fps, colour, pix, size),
-                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size),
+                _decode(rush, s0, s0 + frames, fps, colour, pix, size, rgb_threads),
+                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, yuv_threads),
             )
             try:
                 import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
@@ -564,7 +589,7 @@ def _retouch_piece(
                 return i, frame, yuv, pts, mask, rendered
 
             for _i, frame, yuv, pts, mask, rendered in ordered_frame_pipeline(
-                inputs(), prepare, resolve, finish, workers=workers, thread_name_prefix="rushes-skin"
+                inputs(), prepare, resolve, finish, workers=frame_threads, thread_name_prefix="rushes-skin"
             ):
                 planes, keep = yuv, None
                 out, layer, box = rendered
@@ -600,7 +625,7 @@ def _retouch_piece(
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"skin: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
     lossless = mezzanine_encoder(kind, ypix).lossless
-    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps) if lossless else None
+    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps, budget) if lossless else None
     os.replace(tmp, dst)
     return {"face_frames": faces, **meter.result(), "outside_changed": outside}
 
@@ -694,6 +719,7 @@ def _link(src: Path, dst: Path) -> None:
     tool="ffmpeg",
     needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
     writes=["work/skin/**", "work/mezz/**", "work/mezz.json"],
+    cpu_cost=4,
 )
 def skin(ctx: Ctx) -> None:
     """Very faint deterministic skin evening per kept piece with a face (frequency separation, never generative)."""

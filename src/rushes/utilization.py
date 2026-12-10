@@ -13,6 +13,7 @@ from statistics import mean
 from typing import Any
 
 from .compute import affinity_cpus, thread_count
+from .util import log
 
 INTERVAL_S = 1.0
 
@@ -156,52 +157,103 @@ class Recorder:
         self.remote: dict[str, dict[str, float]] = {}
         self.lock = threading.Lock()
         self.take_lock = threading.Lock()
+        self.failure_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.started = time.monotonic()
         self.cpu = CpuSampler()
+        self.disabled = False
+        self.warned = False
         self.thread = threading.Thread(target=self._run, name="rushes-utilization", daemon=True)
 
+    def _failed(self, where: str, error: Exception) -> None:
+        self.disabled = True
+        self.stop_event.set()
+        with self.failure_lock:
+            warn = not self.warned
+            self.warned = True
+        if warn:
+            log(f"WARNING: utilization recording disabled after {where} failed ({type(error).__name__}: {error})")
+
+    def disable(self) -> None:
+        self.disabled = True
+        self.stop_event.set()
+
     def start(self) -> None:
-        self.thread.start()
+        if self.disabled:
+            return
+        try:
+            self.thread.start()
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("start", e)
 
     def stage_start(self, stage: str) -> None:
-        with self.lock:
-            self.spans[stage] = [time.monotonic() - self.started, None]
-        self._take()  # boundary samples also make sub-second stages measurable
+        if self.disabled:
+            return
+        try:
+            with self.lock:
+                self.spans[stage] = [time.monotonic() - self.started, None]
+            self._take()  # boundary samples also make sub-second stages measurable
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("stage_start", e)
 
     def stage_end(self, stage: str) -> None:
-        self._take()
-        with self.lock:
-            if stage in self.spans:
-                self.spans[stage][1] = time.monotonic() - self.started
+        if self.disabled:
+            return
+        try:
+            self._take()
+            with self.lock:
+                if stage in self.spans:
+                    self.spans[stage][1] = time.monotonic() - self.started
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("stage_end", e)
 
     def remote_sample(self, worker: str, sample: dict, stage: str | None = None) -> None:
-        vals = (sample.get("gpu_busy_pct") or {}).values()
-        with self.lock:
-            if vals:
-                self.remote.setdefault(stage or "remote", {})[worker] = max(float(v) for v in vals)
+        if self.disabled:
+            return
+        try:
+            vals = (sample.get("gpu_busy_pct") or {}).values()
+            with self.lock:
+                if vals:
+                    self.remote.setdefault(stage or "remote", {})[worker] = max(float(v) for v in vals)
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("remote sampler", e)
 
     def _take(self) -> None:
+        if self.disabled:
+            return
         with self.take_lock:
-            row = {"t": round(time.monotonic() - self.started, 3), **snapshot(self.cpu)}
+            try:
+                row = {"t": round(time.monotonic() - self.started, 3), **snapshot(self.cpu)}
+            except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+                self._failed("sampler", e)
+                return
             with self.lock:
                 row["active"] = sorted(k for k, v in self.spans.items() if v[1] is None)
                 row["remote_gpu_busy_pct"] = {stage: dict(values) for stage, values in self.remote.items()}
                 self.samples.append(row)
 
     def _run(self) -> None:
-        while not self.stop_event.wait(self.interval):
-            self._take()
+        try:
+            while not self.stop_event.wait(self.interval):
+                self._take()
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("sampler thread", e)
 
     def finish(self) -> dict:
-        self.stop_event.set()
-        self.thread.join(timeout=max(1.0, self.interval * 2))
-        self._take()
-        now = time.monotonic() - self.started
-        with self.lock:
-            spans = {k: (float(v[0] or 0), float(v[1] if v[1] is not None else now)) for k, v in self.spans.items()}
-            stages = aggregate(list(self.samples), spans, self.allotted)
-        return {"interval_s": self.interval, "allotted_cores": self.allotted, "stages": stages}
+        try:
+            self.stop_event.set()
+            if self.thread.is_alive():
+                self.thread.join(timeout=max(1.0, self.interval * 2))
+            if not self.disabled:
+                self._take()
+            now = time.monotonic() - self.started
+            with self.lock:
+                spans = {k: (float(v[0] or 0), float(v[1] if v[1] is not None else now)) for k, v in self.spans.items()}
+                stages = aggregate(list(self.samples), spans, self.allotted)
+            return {"interval_s": self.interval, "allotted_cores": self.allotted, "stages": stages}
+        except Exception as e:  # noqa: BLE001 - optional diagnostics are fail-open
+            self._failed("finish", e)
+            return {"interval_s": self.interval, "allotted_cores": self.allotted, "stages": {}}
 
 
 def summary(doc: dict) -> str:

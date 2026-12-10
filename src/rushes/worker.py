@@ -538,6 +538,18 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             from .utilization import CpuSampler, snapshot  # noqa: PLC0415
 
             sampler = CpuSampler()
+            sampler_enabled = True
+
+            def utilization_sample() -> dict | None:
+                nonlocal sampler_enabled
+                if not sampler_enabled:
+                    return None
+                try:
+                    return snapshot(sampler)
+                except Exception as e:  # noqa: BLE001 - optional diagnostics never fail a worker job
+                    sampler_enabled = False
+                    _log(f"utilization sampling disabled ({type(e).__name__}: {e})")
+                    return None
 
             def work() -> None:
                 try:
@@ -556,13 +568,14 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
                     try:
                         item = lines.get(timeout=HEARTBEAT_S)
                     except queue.Empty:
-                        item = {"utilization": snapshot(sampler)}
+                        item = {"utilization": utilization_sample() or {}}
                     worker.last_request = time.monotonic()
                     if item is None:
                         break
                     self.wfile.write((json.dumps(item) + "\n").encode())
                     self.wfile.flush()
-                result[0]["utilization"] = snapshot(sampler)
+                if (sample := utilization_sample()) is not None:
+                    result[0]["utilization"] = sample
                 self.wfile.write((json.dumps(result[0]) + "\n").encode())
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):

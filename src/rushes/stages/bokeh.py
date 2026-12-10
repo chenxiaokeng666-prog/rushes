@@ -149,7 +149,7 @@ def _link(src: Path, dst: Path) -> None:
 
 
 # ------------------------------------------------------------------------------------------------- io
-def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[int, int]):  # noqa: ANN202
+def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[int, int], threads_: int = 1):  # noqa: ANN202
     """Stored YUV planes of frames ``[f0, f1)`` of ``path`` conformed to ``fps`` (render's grid, as
     `engines.matte.decode_range`), in ``lay``'s pixel format (no conversion when the file already is)."""
     w, h = size
@@ -157,8 +157,12 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
     vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf]
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-"]
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads_)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), *seek, "-i", str(path), "-map", "0:v:0", "-an"]
+    cmd += ["-filter_threads", str(filt), "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(f1 - f0)]
+    cmd += ["-threads", str(enc), "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-"]
     n = lay.frame_bytes(w, h)
     proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert proc.stdout is not None
@@ -178,16 +182,22 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
             proc.stop()  # the consumer stopped early (the piece needed fewer frames) or an error: kill quietly
 
 
-def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str) -> Pipe:  # noqa: ANN001
+def _encoder(
+    dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str, threads_: int = 1
+) -> Pipe:  # noqa: ANN001
     """FFV1 (or ``kind``) from raw planar YUV on stdin; stderr to a file (never a pipe), reported on failure."""
     w, h = size
     r = fps_rational(fps)
     enc = mezzanine_encoder(kind, out_pix)
+    from ..compute import split  # noqa: PLC0415
+
+    filt, encode = split((1, 1), total=threads_)
     tags = ["-colorspace", colour.space, "-color_primaries", colour.primaries, "-color_trc", colour.trc]
     tags += ["-color_range", colour.src_range]
     # the raw input carries the same tags as the output, so ffmpeg inserts no range or matrix conversion
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-s", f"{w}x{h}", *tags]
-    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", *enc.cargs]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", "-filter_threads", str(filt), *enc.cargs]
+    cmd += ["-threads", str(encode)]
     if (enc.pix_fmt or out_pix) != lay.pix_fmt:
         cmd += ["-pix_fmt", enc.pix_fmt or out_pix]
     cmd += [*tags, "-an", str(dst)]
@@ -287,6 +297,10 @@ def _bokeh_piece(
     base: Path, b0: int, frames: int, fps: float, alpha: Path, depth: Path | None, dst: Path, p: dict, fmt: dict, ctx_info: dict
 ) -> dict:
     """Blur one piece's background into ``dst``; returns its record (the measurements)."""
+    from ..compute import split  # noqa: PLC0415
+
+    budget = frame_workers(ctx_info.get("threads"), reserve=0)
+    pool_threads, base_threads, alpha_threads, encode_threads = split((3, 1, 1, 1), total=budget)
     size, colour, lay, out_pix, kind = fmt["size"], fmt["colour"], fmt["lay"], fmt["out_pix"], fmt["kind"]
     W, H = size
     work = (min(W, WORK_WIDTH), max(2, round(min(W, WORK_WIDTH) * H / W)))
@@ -306,7 +320,8 @@ def _bokeh_piece(
     samples, sample_a, sigmas = [], [], []
     src_flicker = _Flicker()
     prev_y = None
-    for i, (pl, a) in enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha))):
+    base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+    for i, (pl, a) in enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads))):
         small, a_s = small_of(pl), resize(a, work)
         if i in picks:
             samples.append(small)
@@ -326,7 +341,7 @@ def _bokeh_piece(
 
     # pass 2: blur, composite, splice, encode
     tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
-    proc = _encoder(tmp, size, fps, colour, lay, out_pix, kind)
+    proc = _encoder(tmp, size, fps, colour, lay, out_pix, kind, encode_threads)
     assert proc.stdin is not None
     plate_flicker = _Flicker()
     halos: list[np.ndarray] = []
@@ -352,7 +367,7 @@ def _bokeh_piece(
                 pass
             scale = float(1 << (lay.bits - 8))
             span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
-            workers, pending = _pool_limits(size, work, lay, ctx_info.get("threads"))
+            workers, pending = _pool_limits(size, work, lay, pool_threads)
             assert static_backgrounds is not None
             background_y = static_backgrounds[0][0]
 
@@ -390,7 +405,8 @@ def _bokeh_piece(
                     halo = halo_deviations(a_s, qa_out), halo_deviations(a_s, qa_src)
                 return i, planes, a_s, bad, halo
 
-            source = enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
+            base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+            source = enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads)))
             for i, planes, a_s, counts, halo in ordered_frame_pool(
                 source,
                 prepare,
@@ -412,7 +428,8 @@ def _bokeh_piece(
                 proc.stdin.write(join_planes(*planes))
                 n += 1
 
-        source = [] if fast_static else enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
+        base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+        source = [] if fast_static else enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads)))
         for i, (pl, a) in source:
             a_s = resize(a, work)
             small = None if static_blurred is not None else small_of(pl)
@@ -442,7 +459,7 @@ def _bokeh_piece(
                 # path below never materialises a full float RGB frame.
                 rgb = rgb_of(pl)
                 out_bg = resize(blurred, size)
-                out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size), ctx_info.get("threads"))
+                out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size), pool_threads)
                 m = _face_mask(_nearest_box(track, t0 + i / fps), size)
                 if m is not None:
                     out = sharpen_face(out, m, p["face_sharpen"])
@@ -527,7 +544,7 @@ def _bokeh_piece(
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"bokeh: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
     os.replace(tmp, dst)
-    changed = _subject_changed(dst, base, b0, frames, fps, alpha, fmt, p, track, t0)
+    changed = _subject_changed(dst, base, b0, frames, fps, alpha, fmt, p, track, t0, budget)
     return {
         "plate": "median" if plate is not None else "fill",
         "grain_sigma": round(sigma, 4),
@@ -545,7 +562,17 @@ def _bokeh_piece(
 
 
 def _subject_changed(
-    dst: Path, base: Path, b0: int, frames: int, fps: float, alpha: Path, fmt: dict, p: dict, track, t0: float
+    dst: Path,
+    base: Path,
+    b0: int,
+    frames: int,
+    fps: float,
+    alpha: Path,
+    fmt: dict,
+    p: dict,
+    track,
+    t0: float,
+    threads_: int = 1,
 ) -> int | None:  # noqa: ANN001
     """Stored samples of alpha-1 pixels (outside the face-sharpen ellipse) that differ between the **written** file and
     the base: luma per pixel, chroma per block holding one. 0 means the subject is bit-exact; ``None`` for a ProRes
@@ -553,10 +580,13 @@ def _subject_changed(
     lay, size = fmt["lay"], fmt["size"]
     if fmt["kind"] != "ffv1":
         return None
-    out = _planes(dst, 0, frames, fps, lay, size)
-    src = _planes(base, b0, b0 + frames, fps, lay, size)
+    from ..compute import split  # noqa: PLC0415
+
+    out_threads, src_threads, alpha_threads = split((1, 1, 1), total=threads_)
+    out = _planes(dst, 0, frames, fps, lay, size, out_threads)
+    src = _planes(base, b0, b0 + frames, fps, lay, size, src_threads)
     changed = 0
-    for i, (po, pb, a) in enumerate(zip(out, src, read_alpha(alpha, raw=True))):
+    for i, (po, pb, a) in enumerate(zip(out, src, read_alpha(alpha, raw=True, threads_=alpha_threads))):
         keep = a == 65535
         if p["face_sharpen"] > 0:
             m = _face_mask(_nearest_box(track, t0 + i / fps), size)
@@ -689,6 +719,7 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
         *("work/skin.json", "work/skin/**", "work/broll.json"),
     ],
     writes=["work/bokeh/**", "work/mezz/**", "work/mezz.json"],
+    cpu_cost=4,
 )
 def bokeh(ctx: Ctx) -> None:
     """Clean-plate layered background blur per kept piece with a subject matte, composited with edge decontamination."""

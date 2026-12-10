@@ -1,4 +1,5 @@
-from rushes.utilization import aggregate
+from rushes import utilization
+from rushes.utilization import Recorder, aggregate
 
 
 def test_aggregate_fake_samples_and_steady_window():
@@ -14,3 +15,16 @@ def test_aggregate_fake_samples_and_steady_window():
     assert row["cpu_busy_cores"]["mean"] == 7.8
     assert row["cpu_busy_cores_steady"]["mean"] == 12.0
     assert row["gpu_busy_pct_steady"]["p50"] == 90.0
+
+
+def test_sampler_failure_logs_once_disables_and_never_escapes(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(utilization, "snapshot", lambda cpu: (_ for _ in ()).throw(RuntimeError("probe broke")))
+    monkeypatch.setattr(utilization, "log", warnings.append)
+    recorder = Recorder(allotted=4, interval=0.01)
+    recorder.start()
+    recorder.stage_start("matte")
+    recorder.stage_end("matte")
+    report = recorder.finish()
+    assert recorder.disabled and len(warnings) == 1 and "probe broke" in warnings[0]
+    assert report["allotted_cores"] == 4 and isinstance(report["stages"], dict)

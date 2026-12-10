@@ -306,6 +306,7 @@ def _refine_piece(
     key_values=_key_values,
     needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
     writes=["work/matte/**"],
+    cpu_cost=4,
 )
 def matte(ctx: Ctx) -> None:
     """Soft subject alpha per kept piece with a face (matte port), cached per source range."""

@@ -183,15 +183,19 @@ def _name(ctx: EngineCtx) -> str:
 )
 def birefnet(req: MatteReq | MatteLowReq, ctx: EngineCtx) -> MatteRes | MatteLowRes:
     name = _name(ctx)
-    from ..compute import thread_count  # noqa: PLC0415
+    from dataclasses import replace  # noqa: PLC0415
 
-    sess = _session(str(_model(name)), ctx.backend, thread_count(ctx.threads))
+    from ..compute import split, thread_count  # noqa: PLC0415
+
+    ort_threads, pipeline_threads = split((2, 3), total=thread_count(ctx.threads))
+    sess = _session(str(_model(name)), ctx.backend, ort_threads)
+    pipeline_ctx = replace(ctx, threads=pipeline_threads)
     get = getattr(sess, "get_providers", None)
     ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
     model, size = birefnet_model(sess, INPUT_SIZE[name])
     if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
-        return run_matte_low(req, ctx, model, in_size=(size, size))
-    return run_matte(req, ctx, model, work_width=size, in_size=lambda w, h: (size, size))
+        return run_matte_low(req, pipeline_ctx, model, in_size=(size, size))
+    return run_matte(req, pipeline_ctx, model, work_width=size, in_size=lambda w, h: (size, size))
 
 
 def _remote_split(req: object, ctx: EngineCtx, send) -> object:  # noqa: ANN001

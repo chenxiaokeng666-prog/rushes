@@ -4,7 +4,74 @@ from __future__ import annotations
 
 import math
 import os
+from contextlib import AbstractContextManager, ContextDecorator
+from contextvars import ContextVar, Token
 from pathlib import Path
+from typing import overload
+
+_STAGE_SHARE: ContextVar[int | None] = ContextVar("rushes_compute_share", default=None)
+
+
+class _Share(ContextDecorator):
+    def __init__(self, threads: int):
+        self.threads = max(1, int(threads))
+        self.token: Token | None = None
+
+    def __enter__(self) -> int:
+        parent = _STAGE_SHARE.get()
+        self.threads = min(self.threads, parent) if parent is not None else self.threads
+        self.token = _STAGE_SHARE.set(self.threads)
+        return self.threads
+
+    def __exit__(self, *exc: object) -> None:
+        assert self.token is not None
+        _STAGE_SHARE.reset(self.token)
+
+
+@overload
+def share(*, default: int | None = None) -> int: ...
+
+
+@overload
+def share(threads: int, *, default: int | None = None) -> AbstractContextManager[int]: ...
+
+
+def share(threads: int | None = None, *, default: int | None = None) -> int | AbstractContextManager[int]:
+    """Get this stage's CPU share, or temporarily install a (parent-capped) share.
+
+    The scheduler installs one share around a stage. Nested code receives that value through
+    :func:`thread_count` or divides it explicitly with :func:`split`.
+    """
+    if threads is not None:
+        return _Share(threads)
+    current = _STAGE_SHARE.get()
+    return current if current is not None else (thread_count() if default is None else max(1, int(default)))
+
+
+def split(weights: tuple[int | float, ...] | list[int | float], *, total: int | None = None) -> tuple[int, ...]:
+    """Divide a CPU share proportionally into deterministic integer sub-shares.
+
+    Every live component needs one thread. If a tiny share has fewer threads than components, the fixed excess is
+    the small coordination reserve; otherwise the returned values sum exactly to ``total``.
+    """
+    values = tuple(max(0.0, float(w)) for w in weights)
+    if not values:
+        return ()
+    if not any(values):
+        values = (1.0,) * len(values)
+    budget = max(1, int(share() if total is None else total))
+    if budget <= len(values):
+        return (1,) * len(values)
+    weight = sum(values)
+    raw = [budget * w / weight for w in values]
+    allotted = [max(1, math.floor(v)) for v in raw]
+    while sum(allotted) < budget:
+        i = max(range(len(values)), key=lambda n: (raw[n] - allotted[n], -n))
+        allotted[i] += 1
+    while sum(allotted) > budget:
+        i = min((n for n in range(len(values)) if allotted[n] > 1), key=lambda n: (raw[n] - allotted[n], n))
+        allotted[i] -= 1
+    return tuple(allotted)
 
 
 def affinity_cpus() -> set[int]:
@@ -54,6 +121,9 @@ def thread_count(configured: int | float | None = 0, *, reserve: int | float = 1
     allowed = available_cores()
     asked = max(0, int(configured or 0))
     if asked:
-        return max(1, min(allowed, asked))
-    kept = max(0, int(reserve or 0))
-    return max(1, allowed - min(kept, max(0, allowed - 1)))
+        result = max(1, min(allowed, asked))
+    else:
+        kept = max(0, int(reserve or 0))
+        result = max(1, allowed - min(kept, max(0, allowed - 1)))
+    current = _STAGE_SHARE.get()
+    return min(result, current) if current is not None else result

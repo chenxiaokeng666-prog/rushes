@@ -270,3 +270,24 @@ def test_stage_fingerprints_leave_out_the_cli():
         assert not {"hardware.threads", "hardware.reserve_cores"} & set(stages[stage].reads)
     # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
     assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
+
+
+def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):
+    from dataclasses import replace
+
+    from rushes.pipeline import Ctx, cache_key, load_stages
+    from rushes.profiles import NON_OUTPUT_KEYS, Profile, load
+
+    base = load("talking-head")
+    changed = dict(base.values)
+    for key in NON_OUTPUT_KEYS:
+        value = changed[key]
+        changed[key] = (not value) if isinstance(value, bool) else ("serial" if value == "dag" else value + 1)
+    other = Profile("changed-compute", tmp_path / "changed.toml", changed)
+    take = tmp_path / "take"
+    take.mkdir()
+    a = Ctx(take, tmp_path / "a", base, apply_take_profile=False)
+    b = Ctx(take, tmp_path / "b", other, apply_take_profile=False)
+    for stage in load_stages().values():
+        key_stage = replace(stage, inputs=[], tool=None, engine=None, key_values=None)
+        assert cache_key(a, key_stage) == cache_key(b, key_stage), stage.name
