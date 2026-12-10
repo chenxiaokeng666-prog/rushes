@@ -305,14 +305,16 @@ def pack(
             at = snapped[1] if snapped else None
         pl = {k: placed[i][k] for k in ("baseline", "style", "box") if k in placed[i]} if placed else None
         key = [at] if at is not None else ["out", ms(float(c["t0"]))]
+        reason = str(c.get("reason") or "")
         e = entry(
             key,
-            [" ".join(str(c["text"]).split()), c.get("w1"), pl],
+            [" ".join(str(c["text"]).split()), c.get("w1"), pl] + ([reason] if reason else []),
             "take" if at is not None else "out",
             t0=_r(c["t0"]),
             t1=_r(c["t1"]),
             src=at / 1000 if at is not None else None,
             text=str(c["text"]),
+            **({"reason": reason} if reason else {}),
             stale="captions" in stale,
             _ord=[_r(c["t0"]), c.get("w0"), i],
         )
@@ -668,8 +670,8 @@ def build(
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem in ("graphics", "broll") or (live is not None and not live(f.stem)):
-            continue  # graphics and B-roll are listed from graphics.json and broll.json, with their own ids
+        if f.stem in ("graphics", "broll", "captions") or (live is not None and not live(f.stem)):
+            continue  # these are listed from their own stage artifact, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
         got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
@@ -904,9 +906,16 @@ def markdown(p: dict) -> str:
             for e in p.get("broll") or []
         ],
     )
-    table(
-        "Captions",
-        ["n", "id", "output", "text"],
-        [[e["n"], _idc(e), f"{_tc(e['t0'])}-{_tc(e['t1'])}", e["text"]] for e in p["captions"]],
-    )
+    if any(e.get("reason") for e in p["captions"]):
+        table(
+            "Captions",
+            ["n", "id", "output", "why", "text"],
+            [[e["n"], _idc(e), f"{_tc(e['t0'])}-{_tc(e['t1'])}", e.get("reason", ""), e["text"]] for e in p["captions"]],
+        )
+    else:
+        table(
+            "Captions",
+            ["n", "id", "output", "text"],
+            [[e["n"], _idc(e), f"{_tc(e['t0'])}-{_tc(e['t1'])}", e["text"]] for e in p["captions"]],
+        )
     return "\n".join(L).rstrip() + "\n"

@@ -220,6 +220,7 @@ hold = 5.0
 [graphics.links]
 
 [captions]
+mode = "running"
 burn = true
 style = "clean"
 max_chars = 32
@@ -242,6 +243,10 @@ place = "auto"
 candidates = [0.82, 0.7, 0.16]
 busy = 0.06
 halo_above = 150
+emphasis_build = false
+emphasis_overlays = false
+emphasis_max_per_min = 2.0
+emphasis_min_gap = 20.0
 
 [render]
 width = 1920

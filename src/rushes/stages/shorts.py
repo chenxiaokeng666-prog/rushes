@@ -179,7 +179,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     if mezzanine_writer(ctx):
         fixed.append(mezzanine.MANIFEST)
     try:
-        clips = [Path(o["clip"]) for o in overlays_mod.load(ctx) if o.get("clip")]
+        clips = [Path(o["clip"]) for o in overlays_mod.composited(overlays_mod.load(ctx)) if o.get("clip")]
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
     return [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + [ctx.o("qa.json"), ctx.take / "edits.json"]
@@ -397,7 +397,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     band = caption_band(safe, W, H, CAP_SIZE, 2)
     master = (int(plan["width"]), int(plan["height"]))
     shown = []
-    for o in overlays_mod.load(ctx):
+    for o in overlays_mod.composited(overlays_mod.load(ctx)):
         a, b = overlay_frames(o, f, round(float(edl["runtime"]) * f))
         if min(b, S1) > max(a, S0):
             shown.append({**o, "out0": float(o["out0"]) - T0, "out1": float(o["out1"]) - T0})

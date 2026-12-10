@@ -1,0 +1,227 @@
+"""#58: deterministic emphasis captions, exact echoes, sparse timing and review vetoes."""
+
+from __future__ import annotations
+
+import copy
+
+
+def words(text: str, *, start: float = 0.0, step: float = 0.4) -> list[list]:
+    return [[start + i * step, start + i * step + 0.3, w] for i, w in enumerate(text.split())]
+
+
+def test_candidate_rules_cover_quantities_superlatives_opinions_and_key_terms():
+    from rushes.stages.captions import emphasis_candidates
+
+    ws = words(
+        "We saved 42 percent today. It was the biggest change. I think the problem is latency. "
+        "Latency makes every latency test slower."
+    )
+    got = emphasis_candidates(ws, topic_terms=["latency"])
+    by_rule = {c["rule"]: c for c in got}
+
+    assert by_rule["quantity"]["text"] == "42 PERCENT"
+    assert by_rule["superlative"]["text"] == "THE BIGGEST"
+    assert by_rule["opinion"]["text"] == "I THINK"
+    assert by_rule["problem"]["text"] == "THE PROBLEM IS"
+    assert by_rule["key-term"]["accent"].strip(".,").casefold() == "latency"
+    assert all(2 <= len(c["words"]) <= 3 for c in got)
+    assert all(c["text"] == " ".join(w[2] for w in c["words"]).upper() for c in got)
+
+
+def test_salience_reasons_make_key_term_candidates():
+    from rushes.stages.captions import emphasis_candidates
+
+    ws = words("A careful rollout prevents regressions later.")
+    got = emphasis_candidates(ws, salience=[{"term": "rollout", "reason": "central recommendation"}])
+    [card] = [c for c in got if c["rule"] == "salience"]
+    assert "central recommendation" in card["reason"] and "ROLLOUT" in card["text"]
+
+
+def test_density_spacing_and_card_blockers_are_deterministic():
+    from rushes.stages.captions import select_emphasis
+
+    candidates = [
+        {
+            "t0": float(t),
+            "t1": float(t) + 1.2,
+            "score": 100 - i,
+            "text": f"CARD {i}",
+            "words": words(f"card {i}", start=float(t)),
+        }
+        for i, t in enumerate((2, 15, 25, 48, 72, 96, 119))
+    ]
+    blockers = [{"out0": 45.0, "out1": 55.0, "owner": "graphics", "kind": "chapter-card"}]
+    picked = select_emphasis(candidates, runtime=120.0, blockers=blockers)
+
+    assert len(picked) <= 4  # about two per minute
+    assert all(b["t0"] - a["t0"] >= 20 for a, b in zip(picked, picked[1:]))
+    assert not any(c["t0"] < 55 and c["t1"] > 45 for c in picked)
+    assert select_emphasis(candidates, runtime=120.0, blockers=blockers) == picked
+    assert any(c["t0"] == 48 for c in select_emphasis(candidates, runtime=120.0, blockers=blockers, allow_cards=True))
+
+
+def test_exact_echo_validation_accepts_only_a_two_or_three_word_spoken_substring():
+    from rushes.stages.captions import exact_emphasis_echo
+
+    ws = words("This is the biggest change today.")
+    assert exact_emphasis_echo(ws, "THE BIGGEST") == ws[2:4]
+    assert exact_emphasis_echo(ws, "biggest change today") == ws[3:6]
+    assert exact_emphasis_echo(ws, "a bigger change") is None
+    assert exact_emphasis_echo(ws, "is the biggest change") is None
+
+
+def test_timing_starts_on_first_spoken_word_and_holds_in_range():
+    from rushes.stages.captions import emphasis_candidates, select_emphasis
+
+    ws = words("This reached 42 percent today.", start=7.25)
+    [card] = [c for c in emphasis_candidates(ws) if c["rule"] == "quantity"]
+    [picked] = select_emphasis([card], runtime=20.0)
+    assert picked["t0"] == ws[2][0]
+    assert 1.0 <= picked["t1"] - picked["t0"] <= 2.8
+
+
+def _cfg(**captions):
+    return {
+        "captions": {
+            "size": 0.05,
+            "position": 0.915,
+            "emphasis_build": False,
+            **captions,
+        },
+        "brand": {"accent_color": "#12AB34", "text_color": "#FFFFFF"},
+    }
+
+
+def test_emphasis_render_is_uppercase_boxless_and_accents_exactly_one_keyword():
+    from rushes.stages.captions import build_emphasis_subs, emphasis_candidates
+
+    ws = words("We reached 42 percent today.")
+    [card] = [c for c in emphasis_candidates(ws) if c["rule"] == "quantity"]
+    subs = build_emphasis_subs([card], _cfg(), 1920, 1080)
+    [event] = list(subs)
+    style = subs.styles["Emphasis"]
+
+    assert style.bold and style.borderstyle == 1 and style.shadow > 0
+    assert "42 PERCENT" not in event.text  # one word is wrapped in an ASS colour override
+    assert event.text.count("\\1c&H0034AB12&") == 1
+    assert "42" in event.text and "PERCENT" in event.text
+    assert event.start == round(card["t0"] * 1000)
+
+
+def test_word_build_adds_one_exact_spoken_word_at_a_time():
+    from rushes.stages.captions import build_emphasis_subs, emphasis_candidates
+
+    ws = words("The biggest change arrived.")
+    [card] = [c for c in emphasis_candidates(ws) if c["rule"] == "superlative"]
+    events = list(build_emphasis_subs([card], _cfg(emphasis_build=True), 1920, 1080))
+    assert len(events) == 2
+    assert "THE" in events[0].text and "BIGGEST" not in events[0].text
+    assert "THE" in events[1].text and "BIGGEST" in events[1].text
+    assert events[1].start == round(ws[1][0] * 1000)
+
+
+def test_emphasis_reject_is_a_veto_and_reason_reaches_review_pack():
+    from rushes.review_pack import pack
+    from rushes.stages.captions import apply_emphasis_vetoes, emphasis_candidates
+
+    source = [
+        {"i": i, "w": w[2], "t0": w[0] + 10.0, "t1": w[1] + 10.0} for i, w in enumerate(words("We reached 42 percent today."))
+    ]
+    ow = words("We reached 42 percent today.")
+    [card] = [c for c in emphasis_candidates(ow) if c["rule"] == "quantity"]
+    card["w0"], card["w1"] = 2, 3
+    kept = apply_emphasis_vetoes([card], source, [])
+    assert kept == [card]
+    assert apply_emphasis_vetoes([card], source, [{"t": source[2]["t0"], "hide": True}]) == []
+
+    edl = {
+        "fps": 30.0,
+        "runtime": 3.0,
+        "pieces": [{"rush": "main", "src0": 10.0, "src1": 13.0, "out0": 0.0, "out1": 3.0, "f0": 0, "f1": 90}],
+    }
+    cue = {k: card[k] for k in ("t0", "t1", "text", "w0", "w1", "reason")}
+    review = pack(edl, words=source, cues=[cue])
+    assert review["captions"][0]["reason"] == card["reason"]
+
+
+def test_running_renderer_is_byte_identical_when_mode_is_explicit():
+    from rushes.stages.captions import build_subs
+
+    chunks = [words("Running captions stay unchanged.")]
+    base = {
+        "style": "clean",
+        "max_chars": 32,
+        "lines": 1,
+        "size": 0.05,
+        "position": 0.915,
+        "outline": 0.05,
+        "bold": True,
+        "shadow": 0.06,
+    }
+    a = build_subs(copy.deepcopy(chunks), _cfg(**base), 1920, 1080).to_string("ass")
+    b = build_subs(copy.deepcopy(chunks), _cfg(mode="running", **base), 1920, 1080).to_string("ass")
+    assert a == b
+
+
+def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.captions import captions
+    from rushes.stages.render import load_overlays
+
+    take, out = tmp_path / "take", tmp_path / "out"
+    take.mkdir()
+    prof = load(
+        "talking-head",
+        hardware="cpu",
+        overrides=['captions.mode="emphasis"', "render.width=640", "render.height=360"],
+    )
+    ctx = Ctx(take=take, outdir=out, profile=prof)
+    ctx.stage = "captions"
+    source = []
+    for text, start in (("We saved 42 percent.", 1.0), ("I think this works.", 25.0), ("The biggest change.", 50.0)):
+        source += [{"i": len(source) + i, "w": w[2], "t0": w[0], "t1": w[1]} for i, w in enumerate(words(text, start=start))]
+    write_artifact(ctx.w("words.json"), "words", source)
+    write_artifact(
+        ctx.w("edl.json"),
+        "edl",
+        {
+            "engine": "words",
+            "fps": 30.0,
+            "out_fps": 30.0,
+            "source": "fixture.mp4",
+            "pieces": [{"rush": "main", "src0": 0.0, "src1": 60.0, "out0": 0.0, "out1": 60.0, "f0": 0, "f1": 1800}],
+            "runtime": 60.0,
+            "source_duration": 60.0,
+            "cut_sentences": [],
+            "kept_sentences": [],
+            "chapters": [],
+            "reject": [],
+            "warnings": [],
+        },
+    )
+
+    captions(ctx)
+    report = read_artifact(ctx.w("captions.json"), "captions")
+    manifest = read_artifact(ctx.w("overlays") / "captions.json", "overlays")
+    assert report["mode"] == "emphasis" and len(report["cues"]) == 2
+    assert all(c["t0"] == c["word_t0"] and c["reason"] for c in report["cues"])
+    assert len(manifest["overlays"]) == 2
+    assert all(o["layer"] == "caption" and o["clip"] is None for o in manifest["overlays"])
+    assert load_overlays(ctx) == []  # libass draws these; render must not ask for a clip
+    assert "42" in ctx.w("captions.ass").read_text() and "BIGGEST" in ctx.w("captions.ass").read_text()
+
+
+def test_off_mode_writes_empty_caption_outputs(ctx_factory):
+    import pysubs2
+
+    from rushes.artifacts import read_artifact
+    from rushes.stages.captions import _empty_captions
+
+    ctx = ctx_factory()
+    _empty_captions(ctx, {"srt": True, "vtt": True})
+    assert list(pysubs2.load(str(ctx.w("captions.ass")))) == []
+    assert ctx.o("captions.srt").read_text() == "" and ctx.o("captions.vtt").exists()
+    report = read_artifact(ctx.w("captions.json"), "captions")
+    assert report["mode"] == "off" and report["cues"] == []

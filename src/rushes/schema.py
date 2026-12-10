@@ -710,6 +710,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
     },
     "captions": {
+        "mode": (
+            S,
+            "running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions.",
+            {"enum": ["running", "emphasis", "off"]},
+        ),
         "burn": (B, "Burn captions into the master.", {}),
         "style": (
             S,
@@ -780,6 +785,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
             {"minimum": 0, "maximum": 255},
         ),
+        "emphasis_build": (B, "Emphasis mode: reveal the exact phrase one spoken word at a time.", {}),
+        "emphasis_overlays": (
+            B,
+            "Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear.",
+            {},
+        ),
+        "emphasis_max_per_min": (
+            F,
+            "Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit).",
+            {"minimum": 0, "maximum": 12},
+        ),
+        "emphasis_min_gap": (F, "Emphasis mode: minimum seconds between card starts.", {"minimum": 0, "maximum": 600}),
     },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),

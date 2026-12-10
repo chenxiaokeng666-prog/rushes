@@ -6,9 +6,30 @@
 
 Maps the transcript words onto output time, groups them into readable caption chunks, and writes three things: a styled ASS file that `render` burns in, and SRT and VTT tracks for platforms that take separate captions. It also runs a lint pass (line length, lines per cue, reading speed) and reports the results for `qa`.
 
+`captions.mode` selects `running` (that full-caption path, unchanged), `emphasis` (sparse spoken-word cards), or `off`.
+
 ## v0.1 status
 
 **Full.** Chunking rules, ASS styling, SRT and VTT, the lint report and placement (below) are done.
+
+## Emphasis mode
+
+`captions.mode = "emphasis"` scores deterministic candidates from the edited `work/words_out.json`: numbers with
+their units, superlatives, opinion/problem markers, repeated content terms, the plan's topic keywords, and optional
+`work/salience.json` terms with their reasons. It takes at most `captions.emphasis_max_per_min` (2 by default), keeps
+starts at least `captions.emphasis_min_gap` (20 s) apart, and leaves out graphics cards and B-roll unless
+`captions.emphasis_overlays` is true.
+
+Each selected card is an exact consecutive 2-3-word echo from the edited words, upper-cased without rewriting. It
+starts on the first word, holds 1.0-2.8 s, and can reveal one word at a time with `captions.emphasis_build`. The look is
+lower-centre, boxless white text in heavy Inter Bold (bundled under OFL-1.1; a configured brand font still wins), with
+a soft shadow and exactly one keyword in `brand_values.accent_color`. No model is needed for selection; any future
+model ranking or phrase proposal must pass the same exact-substring validator before it can affect a card.
+
+Cards are caption review decisions with their deterministic reason. Rejecting a `caption:` decision writes the normal
+caption `hide` edit and vetoes that card on the next run. Their time and box are also registered in
+`work/overlays/captions.json` with `layer = "caption"`; this is metadata for review/coordination, not a second clip for
+the renderer to composite.
 
 ## Placement
 
@@ -82,6 +103,7 @@ Alternatives:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `captions.mode` | `"running"` | `running`: full readable captions; `emphasis`: sparse exact-word cards; `off`: no captions. |
 | `captions.burn` | `true` | Burn captions into the master (read by `render`). |
 | `captions.style` | `"clean"` | `clean`: the phrase appears. `highlight`: the active word is emphasised. |
 | `captions.max_chars` | `32` | Maximum characters per caption line. |
@@ -104,17 +126,22 @@ Alternatives:
 | `captions.min_gap_frames` | `2` | Smallest gap between consecutive cues, in output frames. |
 | `captions.pause_split` | `0.5` | A pause longer than this (s) ends a caption phrase. |
 | `captions.max_late` | `0.25` | Longest a cue may start after its first word (s). |
+| `captions.emphasis_build` | `false` | Reveal an emphasis phrase one spoken word at a time. |
+| `captions.emphasis_overlays` | `false` | Allow emphasis cards during graphics cards or B-roll. |
+| `captions.emphasis_max_per_min` | `2.0` | Maximum emphasis cards per edited minute. |
+| `captions.emphasis_min_gap` | `20.0` | Minimum seconds between emphasis-card starts. |
 | `brand_values.*` | from the brand file | `font`, `font_dir`, `text_color`, `outline_color`, `accent_color` style the captions. |
 
 For vertical frames, a platform profile's `safe_bottom_px` moves the caption position up so it stays clear of the app's interface.
 
 ## Inputs and outputs
 
-- Input: `work/edl.json`, `work/words.json`, `work/analysis.json` (faces), `work/ingest.json`, `work/overlays/*.json`.
+- Input: `work/edl.json`, `work/words.json`, `work/analysis.json` (faces), `work/ingest.json`, `work/overlays/*.json`; emphasis mode also reads `work/plan.json` and optional `work/salience.json`.
 - `work/words_out.json`: `{schema, words: [[start, end, text]]}` in output time.
 - `work/captions.ass`: styled captions for burn-in.
 - `out/captions.srt`, `out/captions.vtt`: caption tracks.
 - `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, the first word's output start `word_t0`, source words `w0`/`w1`, `flags`), `reading` (the rules used), `fast`, `late` and `short` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
+- `work/overlays/captions.json`: emphasis-card timing and boxes (`layer = "caption"`); absent in running/off mode.
 
 ## GPU and hardware
 
@@ -126,6 +153,7 @@ CPU only.
 rushes run <take> --profile talking-head --only captions
 rushes run <take> --profile talking-head --set captions.max_chars=28 --set captions.lines=2 --only captions render
 rushes run <take> --profile short-vertical --set captions.style=highlight --only captions
+rushes run <take> --profile talking-head --set captions.mode=emphasis --set captions.emphasis_build=true --only captions render
 rushes run <take> --profile talking-head --set captions.burn=false --only render
 ```
 

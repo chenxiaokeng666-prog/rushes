@@ -1228,6 +1228,15 @@
    "type": "object",
    "additionalProperties": false,
    "properties": {
+    "mode": {
+     "type": "string",
+     "description": "running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions.",
+     "enum": [
+      "running",
+      "emphasis",
+      "off"
+     ]
+    },
     "burn": {
      "type": "boolean",
      "description": "Burn captions into the master."
@@ -1357,6 +1366,26 @@
      "description": "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
      "minimum": 0,
      "maximum": 255
+    },
+    "emphasis_build": {
+     "type": "boolean",
+     "description": "Emphasis mode: reveal the exact phrase one spoken word at a time."
+    },
+    "emphasis_overlays": {
+     "type": "boolean",
+     "description": "Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear."
+    },
+    "emphasis_max_per_min": {
+     "type": "number",
+     "description": "Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit).",
+     "minimum": 0,
+     "maximum": 12
+    },
+    "emphasis_min_gap": {
+     "type": "number",
+     "description": "Emphasis mode: minimum seconds between card starts.",
+     "minimum": 0,
+     "maximum": 600
     }
    }
   },

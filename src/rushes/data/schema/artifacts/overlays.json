@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.overlays/1",
   "title": "Overlay manifest of one stage (work/overlays/<stage>.json)",
-  "description": "Overlays one stage registered, in output time (seconds), written by overlays.register: id (unique across stages), kind, owner (the stage), out0 < out1, normalised box {x,y,w,h}, clip (video or still image), z (bottom to top). The render merges every stage's file.",
+  "description": "Overlays one stage registered, in output time (seconds), written by overlays.register: id (unique across stages), kind, owner (the stage), out0 < out1, normalised box {x,y,w,h}, clip (video or still image), z (bottom to top). The render merges clip overlays; layer=caption entries are metadata for libass-rendered captions.",
   "type": "object",
   "required": [
     "schema",
@@ -122,9 +122,10 @@
           },
           "layer": {
             "enum": [
-              "base"
+              "base",
+              "caption"
             ],
-            "description": "base: part of the picture (a B-roll over the A-roll), not a floating box; captions, graphics and qa do not keep clear of it"
+            "description": "base: part of the picture (B-roll), not a floating box; caption: timing/box metadata for a libass-rendered caption, not a clip to composite"
           },
           "fade": {
             "type": "object",

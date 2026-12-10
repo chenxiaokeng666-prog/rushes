@@ -114,6 +114,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "camoverlay.morph_s",
         "camoverlay.shadow",
         # captions
+        "captions.mode",
         "captions.burn",
         "captions.style",
         "captions.max_chars",
@@ -131,6 +132,10 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "captions.candidates",
         "captions.busy",
         "captions.halo_above",
+        "captions.emphasis_build",
+        "captions.emphasis_overlays",
+        "captions.emphasis_max_per_min",
+        "captions.emphasis_min_gap",
         # render size and the working files
         "render.width",
         "render.height",

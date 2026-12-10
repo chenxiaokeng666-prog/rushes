@@ -1,5 +1,5 @@
-"""Overlay manifests (``work/overlays/<stage>.json``, ``rushes.overlays/1``): every picture laid over the base in output
-time, one file per owning stage.
+"""Overlay manifests (``work/overlays/<stage>.json``, ``rushes.overlays/1``): every picture laid over the base, plus
+caption-layer timing/box metadata, in output time, one file per owning stage.
 
 Stages that add an overlay (camera picture-in-picture, graphics, caption placement) call ``register`` while they run;
 the entry's owner is the running stage (``ctx.stage``) and it lands in that stage's own file. The pipeline clears a
@@ -106,7 +106,8 @@ def register(
     if style is not None:
         extra["style"] = str(style)
     if layer is not None:
-        extra["layer"] = str(layer)  # "base": part of the picture (a B-roll), not a floating box to keep clear of
+        # base: part of the picture; captions: rendered by libass, registered only for timing/box consumers.
+        extra["layer"] = str(layer)
     if fade:
         extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
     entry = {
@@ -126,8 +127,13 @@ def register(
 
 def floating(ovs: list[dict]) -> list[dict]:
     """The overlays that float over the picture (camera card, graphics): base-layer ones (``layer = "base"``, a
-    B-roll replacing the picture) are left out, so captions, graphics and qa never keep clear of the whole frame."""
-    return [o for o in ovs if o.get("layer") != "base"]
+    B-roll replacing the picture) and caption metadata (drawn by libass, not a second clip) are left out."""
+    return [o for o in ovs if o.get("layer") not in {"base", "caption"}]
+
+
+def composited(ovs: list[dict]) -> list[dict]:
+    """Overlays the renderer composites as clips. Caption-layer entries describe libass events and have no clip."""
+    return [o for o in ovs if o.get("layer") != "caption"]
 
 
 def active(ctx: "Ctx", t: float) -> list[dict]:

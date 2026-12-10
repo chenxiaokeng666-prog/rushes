@@ -281,6 +281,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
+| `mode` | string | `running`, `emphasis`, `off` | running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions. |
 | `burn` | boolean |  | Burn captions into the master. |
 | `style` | string | `clean`, `highlight` | clean = phrase appears; highlight = active word emphasised (vertical formats). |
 | `max_chars` | integer | 8..80 | Maximum characters per caption line. |
@@ -303,6 +304,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
 | `halo_above` | number | 0..255 | Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline. |
+| `emphasis_build` | boolean |  | Emphasis mode: reveal the exact phrase one spoken word at a time. |
+| `emphasis_overlays` | boolean |  | Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear. |
+| `emphasis_max_per_min` | number | 0..12 | Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit). |
+| `emphasis_min_gap` | number | 0..600 | Emphasis mode: minimum seconds between card starts. |
 
 ## [render]
 
