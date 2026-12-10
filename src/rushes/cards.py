@@ -460,8 +460,10 @@ def _public_address(raw: object) -> bool:
 
 
 def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
-    if resolver is not socket.getaddrinfo or clock is not time.monotonic:
-        answers = resolver(host, port, type=socket.SOCK_STREAM)
+    # None is the system resolver, looked up at call time (a default bound at import time would capture whatever
+    # socket.getaddrinfo was then, e.g. a test's network blocker), run in a killable child.
+    if resolver is not None or clock is not time.monotonic:
+        answers = (resolver or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
         if deadline is not None:
             _remaining_seconds(deadline, clock)
         return answers
@@ -510,7 +512,7 @@ def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | Non
 def _resolve_public_target(
     raw: str,
     *,
-    resolver=socket.getaddrinfo,
+    resolver=None,
     deadline: float | None = None,
     clock=time.monotonic,
 ) -> _ResolvedTarget:  # noqa: ANN001
@@ -549,7 +551,7 @@ def _resolve_public_target(
     return _ResolvedTarget(target, host, port, family, str(address))
 
 
-def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noqa: ANN001
+def validate_public_url(raw: str, *, resolver=None) -> str:  # noqa: ANN001
     """Return the clean URL after resolving its host and requiring every address to be globally routable."""
     _resolve_public_target(raw, resolver=resolver)
     return clean_url(raw)
@@ -692,7 +694,7 @@ def _fetch_once(
     headers: dict,
     body: bytes | None,
     timeout_s: float,
-    resolver=socket.getaddrinfo,  # noqa: ANN001
+    resolver=None,  # noqa: ANN001
     resolved: _ResolvedTarget | None = None,
     socket_factory=None,  # noqa: ANN001
     ssl_context_factory=None,  # noqa: ANN001
@@ -1545,7 +1547,7 @@ def _serve_browser_fetch(
         }
 
 
-def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo, fetcher=None) -> dict:  # noqa: ANN001
+def _run_browser(request: dict, timeout_ms: int, *, resolver=None, fetcher=None) -> dict:  # noqa: ANN001
     """Run one browser operation in a killable process group and serve its HTTP requests."""
     timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
     deadline = time.monotonic() + timeout_ms / 1000
@@ -1721,7 +1723,7 @@ def capture_page(
     day: str | None = None,
     root: Path | None = None,
     timeout_ms: int = 15000,
-    resolver=socket.getaddrinfo,  # noqa: ANN001
+    resolver=None,  # noqa: ANN001
 ) -> dict:
     """Capture a page with a fresh, credential-free Playwright context, or return today's cached capture."""
     target = clean_url(url)
