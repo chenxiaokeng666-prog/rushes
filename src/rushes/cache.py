@@ -245,3 +245,162 @@ class RunLock:
                 msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
             os.close(self._fd)
             self._fd = None
+
+
+def _try_lock(fd: int) -> bool:
+    """An exclusive, non-blocking lock on the open file ``fd`` (flock, or msvcrt on byte 0). False when held."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_AT = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd)
+
+
+class EditsLock:
+    """The take's ``edits.json`` is shared by every profile (each with its own run folder and ``RunLock``), so it has
+    its own lock: a run of any profile holds it shared for as long as it runs, and ``rushes feedback apply`` holds it
+    exclusively while it reads and rewrites edits.json. Two applies cannot interleave, and apply never rewrites
+    edits.json under a running stage; runs of several profiles still run together. Non-blocking: a conflict is
+    ``RushesError("locked")``.
+
+    Built from exclusive locks only, so it works the same where the OS has no shared locks (Windows): the gate
+    ``<take>/.edits.lock``, and one reader file per run in ``<take>/.edits.lock.d/``, locked by that run. A run takes
+    the gate (refused while an apply holds it), makes and locks its reader file, and lets the gate go. Apply holds the
+    gate and is refused while any reader file is locked; a reader file nobody holds (a run that died) is removed.
+
+    Neither the gate nor the reader folder is ever followed through a link (a link there is refused as ``locked``):
+    the folder is opened once with O_NOFOLLOW and every reader file is listed, opened and removed relative to that
+    descriptor. Where that is not possible (Windows) a linked folder is refused by lstat and stale reader files are
+    left in place, never deleted. A take folder where the lock files cannot be made (read-only) is not locked:
+    edits.json cannot be written there either."""
+
+    def __init__(self, take: Path, *, shared: bool):
+        self.path = Path(take) / ".edits.lock"
+        self.readers = Path(take) / ".edits.lock.d"
+        self.shared = shared
+        self._fd: int | None = None
+        self._dir: int | None = None  # the reader folder's descriptor (openat platforms)
+        self._reader: str | None = None
+
+    def _locked(self, doing: str) -> RushesError:
+        return RushesError(
+            "locked",
+            f"{doing} {self.path.parent / 'edits.json'}",
+            fix="wait for it to finish (any profile of the take), then try again",
+        )
+
+    def _link(self, p: Path) -> RushesError:
+        return RushesError(
+            "locked",
+            f"{p} is a link: the edits lock is never taken through one",
+            fix=f"remove {p} (the take's own lock files are plain files and a plain folder)",
+        )
+
+    def _open_readers(self) -> int | None:
+        """The reader folder, made when missing and never followed through a link: a descriptor (openat platforms),
+        else None after an lstat check."""
+        if os.path.islink(self.readers):
+            raise self._link(self.readers)
+        with contextlib.suppress(FileExistsError):
+            self.readers.mkdir()
+        if not _AT:
+            if os.path.islink(self.readers) or not self.readers.is_dir():
+                raise self._link(self.readers)
+            return None
+        try:
+            return os.open(self.readers, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+        except OSError:
+            raise self._link(self.readers) from None
+
+    def __enter__(self) -> EditsLock:
+        if os.path.islink(self.path):
+            raise self._link(self.path)
+        try:
+            gate = os.open(self.path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o644)
+        except OSError:
+            if os.path.islink(self.path):
+                raise self._link(self.path) from None
+            return self  # a read-only take: nothing can write edits.json there either
+        if not _try_lock(gate):
+            os.close(gate)
+            raise self._locked("feedback is being applied to" if self.shared else "another feedback apply is writing")
+        try:
+            self._dir = self._open_readers()
+            if self.shared:
+                self._reader = f"{os.getpid()}-{os.urandom(6).hex()}.lock"
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+                fd = (
+                    os.open(self._reader, flags, 0o644, dir_fd=self._dir)
+                    if self._dir is not None
+                    else os.open(self.readers / self._reader, flags, 0o644)
+                )
+                _try_lock(fd)  # a new file of ours: always free
+                self._fd = fd
+            else:
+                self._check_readers()
+                self._fd, gate = gate, -1
+        except BaseException:
+            self._release()
+            raise
+        finally:
+            if gate != -1:
+                _unlock(gate)
+                os.close(gate)
+        return self
+
+    def _check_readers(self) -> None:
+        """Apply's check: refuse while a reader file is locked; remove one nobody holds (openat platforms only)."""
+        names = os.listdir(self._dir) if self._dir is not None else os.listdir(self.readers)
+        for name in sorted(n for n in names if n.endswith(".lock")):
+            try:
+                if self._dir is not None:
+                    rfd = os.open(name, os.O_RDWR | _NOFOLLOW, dir_fd=self._dir)
+                else:
+                    rfd = os.open(self.readers / name, os.O_RDWR)
+            except OSError:
+                continue  # gone, or a link: neither is a run's reader file
+            try:
+                if not _try_lock(rfd):
+                    raise self._locked("a run of this take is using")
+                _unlock(rfd)
+            finally:
+                os.close(rfd)
+            if self._dir is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=self._dir)  # nobody held it: a run that died
+
+    def _release(self) -> None:
+        if self._fd is not None:
+            _unlock(self._fd)
+            os.close(self._fd)
+            self._fd = None
+        if self._reader is not None:
+            with contextlib.suppress(OSError):
+                if self._dir is not None:
+                    os.unlink(self._reader, dir_fd=self._dir)
+                else:
+                    (self.readers / self._reader).unlink()
+            self._reader = None
+        if self._dir is not None:
+            os.close(self._dir)
+            self._dir = None
+
+    def __exit__(self, *exc: object) -> None:
+        self._release()

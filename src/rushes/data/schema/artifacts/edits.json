@@ -193,7 +193,9 @@
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+"cut-cover",
+"dissolve"
             ],
             "description": "the move kind (the review pack's moves kind)"
           },
@@ -205,16 +207,66 @@
           "hide": {
             "const": true,
             "description": "veto the move: the moves stage leaves it out"
+          },
+          "centre": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "framing: the crop centre [x, y] in frame fractions (a punch-in holds it; a push-in or Ken Burns ends on it); clamped so the crop stays inside the picture"
+          },
+          "scale": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "framing: the crop scale (1 = the whole frame; a punch-in holds it, a push-in or Ken Burns ends on it); capped by the source's headroom (moves.max_upscale)"
           }
         },
         "required": [
           "kind",
-          "t",
-          "hide"
+          "t"
         ],
+        "anyOf": [
+          {
+            "required": [
+              "hide"
+            ]
+          },
+          {
+            "required": [
+              "centre"
+            ]
+          },
+          {
+            "required": [
+              "scale"
+            ]
+          }
+        ],
+        "not": {
+          "required": [
+            "hide"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "centre"
+              ]
+            },
+            {
+              "required": [
+                "scale"
+              ]
+            }
+          ]
+        },
         "additionalProperties": false
       },
-      "description": "camera-move vetoes (rushes feedback reject of a move: id): the moves stage leaves out the move of that kind starting at take time t"
+      "description": "camera-move vetoes and framings (rushes feedback reject or change of a move: id): the moves stage leaves out the move of that kind starting at take time t (hide), or gives it that crop centre and scale"
     },
     "graphics": {
       "type": "array",

@@ -7,34 +7,93 @@
 Plans the camera moves a talking-head editor makes by hand, on the base picture only. Camoverlay, graphics and
 captions are composited after it and never move.
 
-- **Punch-in (hides jump cuts):** every boundary between two kept pieces is a jump cut. Inside a chapter, the framing
-  alternates between wide (1.00x) and tight at every jump cut, starting wide; a chapter start resets to wide. The tight
-  scale is the style's larger one when the piece opens on an emphasis word (a number, a superlative, a short list of
-  intensifiers) or is a sentence start right after a cut retake, filler or false start; otherwise the smaller one.
-  Two punch-ins in a row never share a scale. A cut is exempt (and recorded with its reason) at a chapter start, when
-  either side has no face, or when there is no headroom for two distinct punch-in scales.
-- **Slow push-in:** on a wide piece long enough for it, an eased (`ease-in-out`) push toward the face, ending on the
-  piece's last frame, so it resets at the cut. Its end scale stays 0.04 below the next tight scale, so the cut after
-  it still changes framing.
-- **Ken Burns:** on screen pieces (the main rush has a face track but no face there), a slow centred push, capped where
-  on-screen text would go soft. With OCR line heights (scan) under 18 output pixels the move stays lossless; without
-  that evidence it is lossless only, up to the headroom: a 4K or 1440p screen on a 1080p master still moves, an
-  equal-size screen gets no Ken Burns.
+**A move is intentional: driven by the content, and few. A first render had 70 moves in 8:47 and they read as noise.** Every move is
+placed on something the speaker says, and its reason says what, in his words:
+
+- **What is said** is `work/salience.json` (`rushes.salience/1`, written by plan): a score 0-1 and a reason
+  (`key_point`, `emphasis`, `number`, `punchline`, `turn`) per kept sentence. A sentence needs `moves.min_salience`
+  (subtle 0.5) to get a move; everything under it is left alone.
+- **How it is said** (`rushes.picture.prosody`, cheap and CPU only: the cut stage's RMS envelope plus a short
+  autocorrelation pitch estimate on `voice.wav`, a stage input, resampled to 16 kHz in blocks and processed in chunks; the
+  autocorrelation is corrected for the analysis window's own decay and the shortest peak within 1 % of the best wins, so a loud second harmonic is not read as an octave error): a pause of 0.4 s or more before the sentence, a loudness peak and
+  a pitch peak (each at least 0.75 standard deviations above the take's usual sentence). The strongest cue adds up to
+  0.15 to the salience, and only when the salience is already 0.2 or more: delivery can tip a borderline point over the
+  line, never make a flat sentence a point. The cues that did are named in the reason.
+
+| Move | When | Reason shown in the review pack (examples) |
+|---|---|---|
+| **Punch-in** (cut-in) | a salient sentence starts within 2.5 s of a jump cut (a piece start): the framing tightens for that piece and the cut back to wide is covered by the same change | `punch-in on a key point: 'The key thing to take away...' (after a 0.9 s pause, pitch peak)` |
+| **Push-in** | a face piece of at least 6 s with a salient sentence in it: an eased push toward the face that starts at least 1 s before the sentence and ends on the piece's last frame, so it resets at the cut | `push-in before the number '1.5 degrees'; 4% over 7.2 s toward the face` |
+| **Ken Burns** | a screen piece (a face track with no face) of at least 6 s with a salient sentence in it: the push starts 1 s before the sentence (or before its part in this piece) and ends on the piece's last frame | `ken-burns on the screen during a turn in the argument: 'But it turns out that...'` |
+
+Every move records its moment (`moment`: sentence id, score, salience reason, cues, text, delivery cues) in
+`work/moves.json`.
+
+- **Punch-in scales and framing.** The scale is the style's larger one for a moment of 0.75 or more (or right after a
+  cut retake, filler or false start), otherwise the smaller; two punch-ins in a row never share a scale. Two punch-ins
+  are never neighbours (the cut after a punch-in is already covered by the return to wide). A chapter start resets to
+  wide and is never punched. A push-in's end scale stays 0.04 below the next punch-in, so that cut still changes
+  framing.
+- **Jump cuts are covered by the quiet category, not by more moves.** Moves are rare on purpose, so the jump cuts
+  between them are handled by **cut covers** (below). `moves_jump_cuts` only checks cuts with no exemption and no
+  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing, and when a cut recorded as `no visible jump` carries a measured face jump (`cuts[].jump_px`) of 6 px or more. Without a face engine every cut records `no face track`; without `salience.json` no move is placed but the covers still are.
+- **Ken Burns text cap.** Capped where on-screen text would go soft. With OCR line heights (scan) under 18 output
+  pixels the move stays lossless; without that evidence it is lossless only, up to the headroom: a 4K or 1440p screen
+  on a 1080p master still moves, an equal-size screen gets no Ken Burns.
 - **Framing:** the crop is centred on the piece's median face box from the analyze track with the eye line on the
   upper third, and clamped inside the picture, so a move is never off-frame. Through a move the crop centre follows the
   share of the crop-width change, so every frame's rectangle mixes the start and end ones: a face at the picture's
-  edge is never cropped mid-push. Without a face engine no move is placed and the reason is recorded.
-- **Restraint:** push-ins and Ken Burns are accepted best first while every 60 s window holds at most
-  `moves.max_per_min` of them. Punch-ins cover the cut, so the cut's own `cut.max_cuts_per_min` bounds them.
+  edge is never cropped mid-push. Without a face engine no move is placed and the reason is recorded; without
+  `work/salience.json` none is placed either (nothing says where a point is).
 
-| `moves.style` | push-in | push length | punch-in scales | Ken Burns | max_per_min | max_upscale |
-|---|---|---|---|---|---|---|
-| `subtle` (default) | 1.03-1.05x | 6-12 s | 1.08x / 1.10x | 1.04x | 3 | 1.10 |
-| `energetic` (short-vertical) | 1.05-1.08x | 4-8 s | 1.11x / 1.15x | 1.06x | 8 | 1.15 |
+### Cut covers (the quiet category)
+
+A jump cut is hidden the standard editing way, separately from the moves: never animated, no SFX, not counted in
+`max_per_min` or `min_gap_s`. For each jump cut that no move already reframes, the planner compares the face box over
+the second before the cut with the second after it (analyze track; eye line, horizontal centre and width, in pixels
+at 1080p) and chooses:
+
+| Face jump | Cover | Decision id and reason (examples) |
+|---|---|---|
+| under 6 px | none: the cut is invisible and stays as it is, with the reason in `cuts` | `no visible jump (the face moves 3 px at 1080p)` |
+| 6-30 px | a **2-frame dissolve** (a morph cut): the last frame before and the first after the cut are mixed 2/3 + 1/3 and 1/3 + 2/3; no frame is added or lost, audio sync is untouched | `cover:...` `2-frame dissolve: the face jumps 11 px at the cut (1080p)` |
+| 30 px and up | a **static reframe**: the piece after the cut is held at a fixed scale (subtle 1.07x, energetic 1.10x, within the headroom cap), centred on the face, then the next cut returns to wide, so framings alternate; no animation | `cover:...` `static reframe 1.07x: the face jumps 58 px at the cut (1080p)` |
+
+A cut where a retake, filler or false start was cut is always covered (a dissolve at least, even when the face did not move), whatever `max_per_min` and `min_gap_s` say. A static reframe needs room: a piece that already has a move, a neighbour whose framing would then match, or a scale
+cap under 1.04x fall back to a dissolve. Chapter starts, screen pieces and cuts hidden under the opaque part of a
+B-roll span get no cover (a cover under a span's opaque part is dropped; a hidden cut is exempt as before). Covers are
+decisions with ids `cover:<hash>`, listed in the review pack's moves section next to the moves; rejecting one writes
+the usual `moves` veto (`kind` `cut-cover` or `dissolve`) and removes exactly that cover. Static covers sit in
+`moves.json` `moves` (kind `cut-cover`, `ease` `hold`, so captions, graphics and the camera overlay keep clear of the
+framed face like any move); dissolves are listed in `dissolves` and a `cuts` entry carries `cover: "dissolve"`.
+Render applies the dissolves to the base picture in both the fast path and the window path. A covered cut that falls
+on a window edge (an overlay edge, or the split at eight runs) is still drawn: each window reads the one neighbouring
+frame, mixes it in and drops it, so the windows together equal one window. With no headroom for a punch-in the visible
+jump cuts still get a dissolve (it needs no scale); qa fails a `cover: "dissolve"` cut with no record in `dissolves`
+and a `no visible jump` cut with no measured `jump_px`. B-roll hides a cut only in a span's opaque frames
+(`rushes.broll.opaque_frames`); a `screen+cam` span, whose presenter card shows the A-roll without the moves, hides no cut while `camoverlay.enabled` is on (that setting is part of the moves key). A covered cut inside such a card is tagged `cuts[].card`; camoverlay then mixes the 2-frame dissolve into the card's own pieces (the styled RGBA frames: picture, cut-out silhouette and shadow alike) (same frame count, `camoverlay.json` `dissolves`), and `moves_jump_cuts` counts the cut as covered only when that record exists.
+
+### Density: why these defaults
+
+Moves earn attention by being rare. The first version placed one at every other jump cut (70 in 8:47, about 8 a minute,
+a move on most sentences, so none of them meant anything). A viewer reads a camera move as "this matters", which only
+works if most seconds have none. The defaults:
+
+| `moves.style` | max_per_min (any 60 s) | min_gap_s | min_salience | push-in | push length | punch-in scales | Ken Burns | max_upscale |
+|---|---|---|---|---|---|---|---|---|
+| `subtle` (default) | 3 | 12 | 0.5 | 1.03-1.05x | 6-12 s | 1.08x / 1.10x | 1.04x | 1.10 |
+| `energetic` (short-vertical) | 6 | 6 | 0.4 | 1.05-1.08x | 4-8 s | 1.11x / 1.15x | 1.06x | 1.15 |
+
+- `max_per_min` counts every move (it used to count push-ins and Ken Burns only) in any 60 s window; `min_gap_s` is the
+  least time between two moves' starts. Three in a minute with 12 s between them is the most the style allows, about
+  one move per 20 s at the busiest; the salience threshold keeps real talks far under that (a salience of 0.5 is a
+  number, a turn, an emphasis or a signposted point, roughly one sentence in five).
+- The best moments win the slots (score = salience plus delivery lift); a moment that lost to the cap, the gap or a
+  neighbour is recorded as a skipped decision with the reason.
+- Override with `--set moves.max_per_min=2`, `moves.min_gap_s=20`, `moves.min_salience=0.65` for fewer, or lower for more.
 
 short-vertical crops to 1080x1920: a 16:9 1080p source has headroom 0.56 there (the fit already upscales it), so its
 moves are capped at 0.56 x 1.15 = 0.64x, below 1: it gets no moves. A vertical (phone) or 4K source has the room.
-| `off` (gameplay) | - | - | - | - | - | - |
 
 ## Resolution headroom
 
@@ -65,8 +124,8 @@ camera overlay scores every screen area a corner can show over the moves. These 
 
 ## Writes
 
-- `work/moves.json` (`rushes.moves/1`): the style and its resolved limits, the headroom, every move (`id`, `kind`,
-  `out0`/`out1`, `f0`/`f1`, `scale0`/`scale1`, `centre` start and end, `ease`, `reason`, `upscale`, its Take-time
+- `work/moves.json` (`rushes.moves/1`): the style and its resolved limits (`max_per_min`, `min_gap_s`, `min_salience`), the headroom, every move (`id`, `kind`,
+  `out0`/`out1`, `f0`/`f1`, `scale0`/`scale1`, `centre` start and end, `ease`, `reason`, `moment`, `upscale`, its Take-time
   anchor) and every jump cut with its exemption. Moves may carry an explicit `path` of keyframes instead of an ease.
 
 Each move is an R2 decision `move:<hash>` (kind, rush, Take time of its first frame) and is listed in the review pack.

@@ -337,7 +337,7 @@
     },
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. No tier or no valid proposal: the rules result."
     }
    }
   },
@@ -1211,7 +1211,7 @@
    "properties": {
     "style": {
      "type": "string",
-     "description": "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale.",
+     "description": "moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale.",
      "enum": [
       "subtle",
       "energetic",
@@ -1220,9 +1220,21 @@
     },
     "max_per_min": {
      "type": "number",
-     "description": "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8).",
+     "description": "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6).",
      "minimum": 0,
      "maximum": 30
+    },
+    "min_gap_s": {
+     "type": "number",
+     "description": "moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "min_salience": {
+     "type": "number",
+     "description": "moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4).",
+     "minimum": 0,
+     "maximum": 1
     },
     "max_upscale": {
      "type": "number",
@@ -1606,7 +1618,7 @@
    "properties": {
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for title variants, a description lead and tags (all validated by code)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise)."
     },
     "title": {
      "type": "string",
@@ -1863,8 +1875,9 @@
    "properties": {
     "provider": {
      "type": "string",
-     "description": "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
+     "description": "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server is still asked first.",
      "enum": [
+      "auto",
       "none",
       "openai-compatible",
       "openai",
@@ -1878,6 +1891,31 @@
     "model": {
      "type": "string",
      "description": "Model name sent to the provider."
+    },
+    "detect": {
+     "type": "boolean",
+     "description": "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process."
+    },
+    "local_urls": {
+     "type": "array",
+     "description": "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "local_model": {
+     "type": "string",
+     "description": "Model name for the local tier (empty: the first model the server lists)."
+    },
+    "thinking": {
+     "type": "boolean",
+     "description": "Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens."
+    },
+    "detect_timeout": {
+     "type": "number",
+     "description": "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+     "minimum": 0.05,
+     "maximum": 10
     },
     "api_key_env": {
      "type": "string",
