@@ -6,11 +6,14 @@ import importlib.metadata
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
-from ctypes import CDLL, c_int
+from ctypes import CDLL, c_int, get_errno
 from pathlib import Path
+
+NETWORK_NAMESPACE_WARNING = "network namespace unavailable; using the closed-loopback proxy fallback"
 
 
 def _write_result(path: Path, result: dict) -> None:
@@ -28,6 +31,33 @@ def _become_child_subreaper() -> bool:
         return prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
     except (AttributeError, OSError):
         return False
+
+
+def _enter_network_namespace() -> None:
+    """Give the worker its own user and network namespaces before exec."""
+    uid, gid = os.getuid(), os.getgid()
+    clone_newuser = getattr(os, "CLONE_NEWUSER", 0x10000000)
+    clone_newnet = getattr(os, "CLONE_NEWNET", 0x40000000)
+    unshare = getattr(os, "unshare", None)
+    if callable(unshare):
+        unshare(clone_newuser | clone_newnet)
+    else:
+        libc = CDLL(None, use_errno=True)
+        libc.unshare.argtypes = [c_int]
+        libc.unshare.restype = c_int
+        if libc.unshare(clone_newuser | clone_newnet) != 0:
+            errno = get_errno()
+            raise OSError(errno, os.strerror(errno))
+
+    # A combined user/network unshare starts with empty ID maps. Restore only
+    # this caller's IDs so the worker can still read the supplied local files.
+    Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1")
+    try:
+        Path("/proc/self/setgroups").write_text("deny")
+    except OSError:
+        if Path("/proc/self/setgroups").read_text().strip() != "deny":
+            raise
+    Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1")
 
 
 def _linux_children(pid: int) -> set[int]:
@@ -80,12 +110,30 @@ def _supervise(request_path: Path, result_path: Path) -> int:
         terminating = True
 
     previous = signal.signal(signal.SIGTERM, terminate)
-    worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
-        [sys.executable, "-m", "rushes.cards_browser", "--worker", str(request_path), str(result_path)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    command = [sys.executable, "-m", "rushes.cards_browser", "--worker", str(request_path), str(result_path)]
+    isolated_env = os.environ.copy()
+    isolated_env.pop("_RUSHES_CARDS_NETWORK_WARNING", None)
+    isolated_env["_RUSHES_CARDS_NETWORK_NAMESPACE"] = "1"
+    try:
+        worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=isolated_env,
+            preexec_fn=_enter_network_namespace,  # noqa: PLW1509 - dedicated single-threaded supervisor
+        )
+    except (OSError, subprocess.SubprocessError):
+        fallback_env = os.environ.copy()
+        fallback_env.pop("_RUSHES_CARDS_NETWORK_NAMESPACE", None)
+        fallback_env["_RUSHES_CARDS_NETWORK_WARNING"] = NETWORK_NAMESPACE_WARNING
+        worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=fallback_env,
+        )
     returncode = 128 + signal.SIGTERM
     try:
         while not terminating:
@@ -165,7 +213,13 @@ def _browser_info() -> dict:
 
 
 def _capture(request: dict) -> dict:
-    from .cards import _BOXES_JS, _DISABLED_BROWSER_FEATURES, _local_route, safe_card_data  # noqa: PLC0415
+    from .cards import (  # noqa: PLC0415
+        _BOXES_JS,
+        _DISABLED_BROWSER_FEATURES,
+        _local_route,
+        _sanitize_local_html,
+        safe_card_data,
+    )
 
     source = Path(request["html"])
     image = Path(request["image"])
@@ -173,6 +227,17 @@ def _capture(request: dict) -> dict:
     timeout_ms = int(request["timeout_ms"])
     manager = _playwright_manager()
     pw = browser = context = None
+    proxy_guard = None
+    try:
+        proxy_guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_guard.bind(("127.0.0.1", 0))
+        proxy_port = proxy_guard.getsockname()[1]
+    except OSError:
+        _close_quietly(proxy_guard)
+        proxy_guard = None
+        if not os.environ.get("_RUSHES_CARDS_NETWORK_NAMESPACE"):
+            raise
+        proxy_port = 9  # A fresh network namespace has no listeners.
     try:
         pw = manager.start()
         browser = pw.chromium.launch(
@@ -181,12 +246,15 @@ def _capture(request: dict) -> dict:
             args=[
                 "--disable-background-networking",
                 "--disable-preconnect",
+                "--disable-quic",
                 "--disable-webrtc",
                 "--dns-prefetch-disable",
                 f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}",
                 "--enforce-webrtc-ip-permission-check",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                f"--proxy-server=http://127.0.0.1:{proxy_port}",
+                "--proxy-bypass-list=<-loopback>",
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             ],
         )
@@ -205,7 +273,7 @@ def _capture(request: dict) -> dict:
             clear_permissions()
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
-        page.route("**/*", _local_route(source))
+        page.route("**/*", _local_route(source, html_body=_sanitize_local_html(source)))
         page.route_web_socket("**/*", lambda websocket: websocket.close())
         wedge_file = os.environ.get("_RUSHES_TEST_CARDS_WEDGE_PAGE")
         if wedge_file:
@@ -225,11 +293,16 @@ def _capture(request: dict) -> dict:
               };
             }"""
         )
-        return {"boxes": boxes, "metadata": safe_card_data(metadata)}
+        return {
+            "boxes": boxes,
+            "metadata": safe_card_data(metadata),
+            "network_warning": os.environ.get("_RUSHES_CARDS_NETWORK_WARNING"),
+        }
     finally:
         _close_quietly(context)
         _close_quietly(browser)
         _stop_quietly(pw, manager)
+        _close_quietly(proxy_guard)
 
 
 def _spawn_test_detached_child(marker: str) -> None:

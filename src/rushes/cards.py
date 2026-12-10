@@ -275,6 +275,55 @@ class _LocalAssetParser(HTMLParser):
             self.css.append(data)
 
 
+_BLOCKED_LINK_RELS = frozenset({"dns-prefetch", "modulepreload", "preconnect", "prefetch", "prerender"})
+
+
+class _OfflineHTMLParser(HTMLParser):
+    """Preserve page HTML while removing browser-initiated resource hints."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.output: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.casefold() == "link":
+            rel = next((value or "" for name, value in attrs if name.casefold() == "rel"), "")
+            if _BLOCKED_LINK_RELS.intersection(rel.casefold().split()):
+                return
+        self.output.append(self.get_starttag_text())
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        self.output.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        self.output.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.output.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.output.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        self.output.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        self.output.append(f"<!{decl}>")
+
+    def handle_pi(self, data: str) -> None:
+        self.output.append(f"<?{data}>")
+
+
+def _sanitize_local_html(html: Path) -> str:
+    parser = _OfflineHTMLParser()
+    parser.feed(html.read_text(encoding="utf-8", errors="replace"))
+    parser.close()
+    return "".join(parser.output)
+
+
 def _srcset_urls(value: str) -> list[str]:
     return [part.strip().split(maxsplit=1)[0] for part in value.split(",") if part.strip()]
 
@@ -394,7 +443,7 @@ def local_page_files(html: Path, notice=None) -> list[Path]:  # noqa: ANN001
     return files
 
 
-def _local_route(html: Path, notice=None):  # noqa: ANN001
+def _local_route(html: Path, notice=None, *, html_body: str | None = None):  # noqa: ANN001
     """Build a route handler allowing exactly the bounded files referenced by one HTML card."""
     allowed = set(local_page_files(html, notice))
 
@@ -404,7 +453,9 @@ def _local_route(html: Path, notice=None):  # noqa: ANN001
             resolved = requested.resolve(strict=True) if requested is not None else None
         except (OSError, RuntimeError):
             resolved = None
-        if resolved in allowed:
+        if resolved == html.resolve() and html_body is not None:
+            route.fulfill(status=200, content_type="text/html", body=html_body)
+        elif resolved in allowed:
             route.continue_()
         else:
             route.abort("blockedbyclient")
@@ -675,6 +726,7 @@ def capture_html(html: Path, phrase: str, image: Path, *, timeout_ms: int = 15_0
         "phrase": phrase,
         "boxes": result["boxes"],
         "metadata": result["metadata"],
+        "network_warning": result.get("network_warning"),
         "kind": "html",
     }
 

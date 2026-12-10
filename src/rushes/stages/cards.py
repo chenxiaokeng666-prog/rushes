@@ -284,6 +284,9 @@ def cards(ctx: Ctx) -> None:
                 capture = C.capture_html(Path(card["_html"]), card["phrase"], capture_image)
             else:
                 capture = C.capture_screenshot(Path(card["_screenshot"]), capture_image, len(card.get("marker") or []))
+            network_warning = str(capture.get("network_warning") or "")
+            if network_warning:
+                card = card | {"reason": f"{card['reason']}; warning: {network_warning}"}
             boxes = list(capture.get("boxes") or [])
             timing = list(card.get("marker") or [])
             if not boxes:

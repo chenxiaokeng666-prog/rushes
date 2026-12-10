@@ -6,6 +6,7 @@ import json
 import ntpath
 import nturl2path
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -230,6 +231,57 @@ def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, fixture_name,
     assert got["kind"] == "html" and got["boxes"]
     with Image.open(screenshot) as image:
         assert image.width >= 1000 and image.height >= 700
+
+
+def test_local_html_browser_cannot_open_a_loopback_socket(tmp_path):
+    from rushes.cards import browser_info, capture_html
+
+    browser = browser_info()
+    if not browser["chromium_exists"]:
+        pytest.skip("Chromium is not installed")
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    target = f"http://127.0.0.1:{port}"
+    html = tmp_path / "hostile.html"
+    html.write_text(
+        f"""<!doctype html><html><head>
+        <link rel="preconnect" href="{target}">
+        <link rel="dns-prefetch" href="//127.0.0.1:{port}">
+        </head><body><p>offline field note</p><img src="{target}/image.png">
+        <script>fetch('{target}/fetch'); new WebSocket('ws://127.0.0.1:{port}/socket');</script>
+        </body></html>"""
+    )
+    try:
+        capture_html(html, "offline field note", tmp_path / "capture.png", timeout_ms=5_000)
+        listener.settimeout(0.25)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+    finally:
+        listener.close()
+
+
+def test_local_html_resource_hints_are_removed_before_loading(tmp_path):
+    from rushes.cards import _sanitize_local_html
+
+    html = tmp_path / "page.html"
+    html.write_text(
+        """<link rel="stylesheet" href="page.css">
+        <link rel="preconnect" href="https://example.com">
+        <link rel="DNS-PREFETCH" href="https://example.com">
+        <link rel="prefetch" href="https://example.com/a">
+        <link rel="prerender" href="https://example.com/b">
+        <link rel="modulepreload" href="https://example.com/c">"""
+    )
+
+    sanitized = _sanitize_local_html(html)
+
+    assert 'rel="stylesheet"' in sanitized
+    assert not any(
+        rel in sanitized.casefold() for rel in ("preconnect", "dns-prefetch", "prefetch", "prerender", "modulepreload")
+    )
 
 
 def test_local_page_files_include_only_referenced_bounded_assets(tmp_path):
