@@ -50,6 +50,7 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 |---|---|---|
 | `cuts` | a kept piece of the EDL | `rush`, `src0`, `src1`, `out0`, `out1`, `f0`, `f1`, `frames`, `sids` (its sentences), `text` |
 | `removed` | a sentence outside the edit | `sid`, `src0`, `src1`, `text`, `reasons` |
+| `trims` | a word-level trim inside a kept sentence (`work/trims.json`: filler, repeat, false start), cut or kept | `rush`, `reason`, `text` (its words), `action` (`cut`/`keep`), `why`, `src0`, `src1` (the words), `cut0`, `cut1` (the span removed, cut only), `ref` (the `trim:<rush>:<ms0>-<ms1>` anchor) |
 | `chapters` | a chapter | `t`, `title`, `plan_sid` (the planned sentence, its anchor), `sid` (the kept sentence it opens on), `src` |
 | `captions` | a caption cue | `t0`, `t1`, `text` (one line per row), `src`, `placement` (`baseline`, `style`, `box`) when placed |
 | `graphics` | a graphics card | `kind`, `template`, `params`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
@@ -89,6 +90,7 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 |---|---|
 | `cut:` | rush, source start and end in milliseconds |
 | `removed:` | the sentence's source start and end |
+| `trim:` | rush, and the removed words' source start and end (rev: action, why, cut points). `keep_trims` in `edits.json` takes this id or the `ref` anchor |
 | `chapter:` | the plan's sentence: the take-time start of its first word (`["sid", <id>]` without `sentences.json`) |
 | `caption:` | the take-time start of the source word the cue starts on |
 | `graphic:<kind>:` | kind, and the take-time start of the word it is tied to (a sentence's first word, a spoken link's word), then for a card from `edits.json` its ordinal among the cards at that sentence; or `end` |
@@ -147,7 +149,7 @@ as well, and that a forced re-run of the cut alone leaves nothing stale.
  "out_fps": 30.0,
  "runtime": 41.2,
  "source_duration": 52.0,
- "counts": {"cuts": 8, "removed": 4, "chapters": 0, "captions": 31, "graphics": 1, "overlays": 0},
+ "counts": {"cuts": 8, "removed": 4, "trims": 0, "chapters": 0, "captions": 31, "graphics": 1, "overlays": 0},
  "cuts": [{"id": "cut:340dd90fdc", "rev": "f515fa77", "n": 1, "anchor": "take", "key": ["main", 300, 8600],
            "rush": "main", "src0": 0.3, "src1": 8.6, "out0": 0.0, "out1": 8.3, "f0": 0, "f1": 249, "frames": 249,
            "sids": [0, 1], "stale": false, "text": "Welcome to this short sample take. ..."}],
@@ -161,4 +163,4 @@ as well, and that a forced re-run of the cut alone leaves nothing stale.
 }
 ```
 
-(Shortened: `removed`, `chapters`, `overlays`, `warnings`, `inputs`, `missing` and `links` are always present.)
+(Shortened: `removed`, `trims`, `chapters`, `overlays`, `warnings`, `inputs`, `missing` and `links` are always present.)

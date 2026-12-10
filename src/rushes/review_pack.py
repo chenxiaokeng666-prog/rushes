@@ -1,7 +1,8 @@
 """``rushes review-pack``: every reviewable decision of an edit with a stable id (review-loop.md, point 2).
 
 The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
-kept pieces (``cut:``), the sentences the edit left out (``removed:``), chapters (``chapter:``), caption cues
+kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
+(``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
 (``caption:``), graphics (``graphic:<kind>:``) and the other overlays (``overlay:<kind>:``), each with its source and
 output times. Feedback refers to decisions by these ids.
 
@@ -9,7 +10,7 @@ Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has
 
 - ``id`` answers *which decision*: ``<kind>:<h>``, ``h`` the first 10 hex digits of SHA-256 over the canonical JSON of
   the decision's ``key``, a take-time anchor only (never output time, never list position):
-  cut = rush + source span; removed = the sentence's span; chapter = the plan's sentence (its start word);
+  cut = rush + source span; removed = the sentence's span; trim = rush + the removed words' span; chapter = the plan's sentence (its start word);
   caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
   overlay = owner + kind + source start.
 - ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
@@ -28,7 +29,6 @@ The pack reads only files a run already wrote; it never runs a stage. Entries fr
 from __future__ import annotations
 
 import bisect
-import hashlib
 import json
 import math
 import re
@@ -37,39 +37,14 @@ from typing import Callable
 
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
+from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, canon, decision_key, digest, ms, rev_of  # noqa: F401
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-ID_SCHEME = "rushes.decision-id/1"
-HASH_LEN = 10  # hex digits of an id hash (lengthened on a clash)
-REV_LEN = 8
-KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays")
-PREFIX = {"cuts": "cut", "removed": "removed", "chapters": "chapter", "captions": "caption"}
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays")
+PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
-
-
-def ms(t: float) -> int:
-    """Seconds -> integer milliseconds. The rounding edge sits at x.4863 ms, not x.5: frame instants of 29.97 and
-    59.94 fps land on exact half milliseconds, where float noise would otherwise round either way."""
-    return math.floor(t * 1000 + 0.4863)
-
-
-def canon(x: object) -> str:
-    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def digest(x: object) -> str:
-    return hashlib.sha256(canon(x).encode()).hexdigest()
-
-
-def decision_key(kind: str, key: list | tuple, n: int | None = None) -> str:
-    """``<kind>:<first n (default HASH_LEN) hex digits of sha256(canonical JSON of key)>``."""
-    return f"{kind}:{digest(list(key))[: n or HASH_LEN]}"
-
-
-def rev_of(props: object) -> str:
-    return digest(props)[:REV_LEN]
 
 
 def norm_kind(kind: object) -> str:
@@ -220,13 +195,14 @@ def pack(
     flags: dict | None = None,
     edits_cut: set[int] | None = None,
     stale: set[str] | None = None,
+    trims: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
     ``cues``: caption cues in output time (``captions.json`` ``cues``, with source words ``w0``/``w1``, or
     ``caption_cues``); ``placement``: the placed boxes, one per cue; ``graphics``: ``graphics.json`` cues;
     ``overlays``: the registered overlays of other stages (each with ``owner``); ``plan``: ``plan.json`` chapters;
-    ``flags``: ``flags.json`` (sid -> flags); ``edits_cut``: sentence ids ``edits.json`` cuts; ``stale``: the
+    ``flags``: ``flags.json`` (sid -> flags); ``trims``: ``trims.json`` items (word-level trims); ``edits_cut``: sentence ids ``edits.json`` cuts; ``stale``: the
     sections whose source file is older than the EDL (``captions``, ``graphics``, ``overlays:<owner>``)."""
     from .stages.cut import CUT_FLAGS, plan_sentence  # noqa: PLC0415
 
@@ -292,6 +268,32 @@ def pack(
             )
         )
     removed.sort(key=lambda e: (e["src0"], e["sid"]))
+
+    # trims: every word-level trim candidate (rushes.trims). The key is the removed words' take-time span, the same
+    # anchor trims.json writes (trim:<rush>:<ms0>-<ms1>); the rev changes when it is vetoed or its cut points move.
+    trim_entries = []
+    for t in trims or []:
+        cut = t.get("action") == "cut"
+        trim_entries.append(
+            entry(
+                [str(t["rush"]), ms(float(t["t0"])), ms(float(t["t1"]))],
+                [t.get("action"), t.get("why"), ms(float(t["cut0"])) if cut else None, ms(float(t["cut1"])) if cut else None],
+                "take",
+                rush=str(t["rush"]),
+                reason=str(t["reason"]),
+                text=" ".join(str(w) for w in t.get("words") or []),
+                action=str(t.get("action")),
+                why=t.get("why"),
+                src0=_r(t["t0"]),
+                src1=_r(t["t1"]),
+                cut0=_r(t["cut0"]) if cut else None,
+                cut1=_r(t["cut1"]) if cut else None,
+                ref=str(t.get("anchor", "")),
+                stale=False,
+                _ord=[_r(t["t0"]), str(t["reason"])],
+            )
+        )
+    trim_entries.sort(key=lambda e: (e["src0"], e["src1"]))
 
     chapters = []
     for c in edl.get("chapters") or []:
@@ -420,7 +422,15 @@ def pack(
         )
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
 
-    out = {"cuts": cuts, "removed": removed, "chapters": chapters, "captions": captions, "graphics": gfx, "overlays": ovs}
+    out = {
+        "cuts": cuts,
+        "removed": removed,
+        "trims": trim_entries,
+        "chapters": chapters,
+        "captions": captions,
+        "graphics": gfx,
+        "overlays": ovs,
+    }
     for name, entries in out.items():
         if name in PREFIX:
             assign_ids(entries, lambda e, p=PREFIX[name]: p)
@@ -525,6 +535,10 @@ def build(
     flags = _opt(work, "flags", "flags", inputs, missing, "removed sentences carry no retake reasons")
     cap = _opt(work, "captions", "captions", inputs, missing, "no caption cues or placement")
     gfx = _opt(work, "graphics", "graphics", inputs, missing, "no graphics")
+    trims = None  # optional and quiet when absent: runs cut before word-level trims existed have none to list
+    if (work / "trims.json").exists():
+        trims = read_artifact(work / "trims.json", "trims")
+        inputs.append("work/trims.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -583,6 +597,7 @@ def build(
         flags=flags,
         edits_cut=edits_cut,
         stale=stale,
+        trims=(trims or {}).get("items") if trims else None,
     )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
@@ -663,6 +678,21 @@ def markdown(p: dict) -> str:
         "Removed sentences",
         ["n", "id", "source", "why", "text"],
         [[e["n"], _idc(e), f"{_tc(e['src0'])}-{_tc(e['src1'])}", ", ".join(e["reasons"]), e["text"]] for e in p["removed"]],
+    )
+    table(
+        "Word-level trims (fillers, repeats, false starts)",
+        ["n", "id", "source", "reason", "action", "words"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['src0'])}-{_tc(e['src1'])}",
+                e["reason"],
+                e["action"] + (f" ({e['why']})" if e.get("why") else ""),
+                e["text"],
+            ]
+            for e in p["trims"]
+        ],
     )
     table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
     table(

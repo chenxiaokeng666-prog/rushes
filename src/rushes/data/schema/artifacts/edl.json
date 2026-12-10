@@ -35,6 +35,7 @@
     "kept_sentences": {"type": "array", "items": {"type": "integer"}},
     "chapters": {"type": "array", "items": {"type": "object", "required": ["t", "title"], "properties": {"t": {"type": "number"}, "title": {"type": "string"}, "id": {"type": "integer"}}}},
     "topic": {"type": "string"},
+    "trimmed_words": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "indices of transcript words removed inside kept sentences by word-level trims (work/trims.json); absent when there are none"},
     "reject": {"type": "array", "items": {"type": "string"}},
     "warnings": {"type": "array", "items": {"type": "string"}}
   }
