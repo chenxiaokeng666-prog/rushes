@@ -9,10 +9,24 @@
 One profile file per video type. Driven from the command line or by your AI agent.<br>
 You steer every decision alongside the agent, or hand it the whole run.</p>
 
+> [!WARNING]
+> Rushes is in early development (v0.x, pre-alpha) and changes quickly. Expect rough edges and breaking changes between
+> releases, including to the CLI, profiles and output layout; it is not yet ready for production work. Bug reports and
+> feedback are very welcome in [Issues](https://github.com/jordanallenlewis/rushes/issues) and
+> [Discussions](https://github.com/jordanallenlewis/rushes/discussions).
+
+<p align="center">
+  <a href="#example"><img src="docs/assets/demo/before-after.webp" width="800"
+    alt="Before and after: a wipe moves between a raw interview take and the same moment edited by Rushes, with the pauses and fillers cut, captions, a blurred background and a temperature-map B-roll with the speaker in a corner card. A strip below marks the 10 cuts across the 52-second raw take."></a><br>
+  <sub>Raw take on the left, the same moment after <code>rushes run</code> on the right: 52 s in, 46 s out, one profile.
+  <a href="#example">How it was made</a><br>
+  Footage: NASA / Goddard Scientific Visualization Studio (public domain). NASA does not endorse this project.</sub>
+</p>
+
 <p align="center">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue">
-  <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
+  <img alt="Status: pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-orange">
   <img alt="Runs on CPU, faster on any GPU" src="https://img.shields.io/badge/runs%20on-CPU%20%7C%20NVIDIA%20%7C%20AMD%20%7C%20Intel%20%7C%20Apple-555">
 </p>
 
@@ -25,38 +39,58 @@ You steer every decision alongside the agent, or hand it the whole run.</p>
   <a href="docs/README.md">Docs</a>
 </p>
 
-> [!NOTE]
-> **Example videos coming soon:** see [Example](#example). Until then, `examples/sample-take/`
-> is a 51-second CC0 take with deliberate retakes, filler and long pauses; Rushes turns it into a 29-second captioned
-> master, a vertical short and thumbnails in about a minute on a laptop CPU.
-
 ```bash
-pip install rushes                                  # Python 3.11+, needs ffmpeg on PATH
-rushes doctor                                       # what your machine can accelerate
-rushes run examples/sample-take --profile talking-head
+pipx install rushes                  # or run it without installing: uvx rushes --help (see Install)
+rushes doctor                        # ffmpeg, the encoders that work, GPUs
+rushes run ./my-take --profile talking-head
 ```
+
+> [!TIP]
+> **Try it in a minute:** in a clone of this repository, `examples/sample-take/` is a 51-second CC0 take with
+> deliberate retakes, filler and long pauses; `rushes run examples/sample-take --profile talking-head` turns it into a
+> 29-second captioned master, a vertical short and thumbnails in about a minute on a laptop CPU.
 
 ## Example
 
-One full video edited by Rushes from a raw public-domain interview (about ten minutes of footage with a data-map
-B-roll), linked to its unedited source and licence. Re-make it with the profile in `examples/profiles/`.
+The loop at the top is a reproducible example: one complete, unscripted answer from a public-domain NASA science
+interview, 52 seconds with fillers, false starts, pauses and quiet audio, plus a 30-second temperature-map animation
+as B-roll. Rushes edited it in one run with one profile,
+[`examples/profiles/nasa-interview.toml`](examples/profiles/nasa-interview.toml). The loop wipes between the raw take
+and the same moment of the edit, and its strip marks the cuts across the raw take.
 
-<!-- Placeholder: an embedded video (thumbnail linked to the video), its build-up reel, the profile used,
-     raw minutes in vs. minutes out, and the attribution line copied from the footage's SOURCE.md. -->
+| | Raw take | Rushes |
+|---|---|---|
+| Length | 52.3 s | 46.1 s (10 cuts: pauses, fillers and a false start) |
+| Loudness | -27.6 LUFS integrated | -14.0 LUFS, true peak -2.8 dBTP |
+| Picture | as shot | background blur from a subject matte, slow push-ins, burned-in captions |
+| B-roll | separate file | the map cut in when the speaker says "temperature anomalies", speaker in a corner card, a link card for the data source |
 
-| Format | Profile | Video | Build-up reel | Source footage and licence |
-|---|---|---|---|---|
-| interview with screen B-roll | _coming soon_ | | | _attribution goes here_ |
+Footage: [NASA SVS 14553](https://svs.gsfc.nasa.gov/14553/) (the interview, 129.45-181.75 s) and
+[NASA SVS 5207](https://svs.gsfc.nasa.gov/5207/) (the map), NASA Goddard Space Flight Center / Scientific
+Visualization Studio, public domain (US government work); map data: NASA GISS GISTEMP. No NASA logo is shown or
+added, and NASA does not endorse Rushes. Full provenance, hashes and credits: [docs/assets/demo/MANIFEST.md](docs/assets/demo/MANIFEST.md).
 
-When the first example lands, reproduce it without putting footage in the checkout:
+Re-make it from a checkout of this repository. `ffmpeg` range-seeks into NASA's file, so you download about the 52
+seconds you need rather than the whole 5.9 GB interview. The profile uses word-level cuts, the filler aligner, the subject
+matte and a link card, so install those extras, their models and the card renderer (Node 22.19+) first:
 
 ```bash
-rushes examples fetch <slug>   # public source files -> verified user cache
-rushes showcase <run>          # deterministic 60-90 s layer-by-layer reel
+pipx install "rushes[asr,align,matte,face,graphics]"
+rushes models fetch --core
+rushes tools install hyperframes
+SVS=https://svs.gsfc.nasa.gov/vis
+mkdir -p take
+ffmpeg -y -ss 129.45 -to 181.75 -i "$SVS/a010000/a014500/a014553/Gavin_SVS_Final_Questions_2.mp4" \
+  -vf scale=1920:1080 -c:v libx264 -crf 16 -c:a aac -b:a 256k take/cam.mp4
+curl --fail --location -o take/screen-gistemp.mp4 "$SVS/a000000/a005200/a005207/2023GISTEMP_Map_HD.mp4"
+rushes run ./take --profile nasa-interview --profile-path examples/profiles
+rushes showcase ./take/_rushes/nasa-interview      # 60-90 s layer-by-layer reel of what each stage did
 ```
 
-Then compare the run's decisions and QA measurements with the recorded result: `rushes examples check <slug> <run>`.
-See the [example reproduction guide](docs/how-to/reproduce-examples.md).
+The before/after clip is built from that run by [`scripts/make_readme_demo.py`](scripts/make_readme_demo.py). For
+examples registered with pinned hashes, `rushes examples fetch <slug>` and `rushes examples check <slug> <run>` fetch
+the footage into your user cache and compare your run with the recorded result; see the
+[example reproduction guide](docs/how-to/reproduce-examples.md).
 
 ## What it is
 
@@ -281,12 +315,13 @@ never code, and stop when out/qa.json passes. Do not publish.
 
 ## Status
 
-Alpha, version 0.2. The CLI, the JSON contract (`rushes contract --json`), the profile format and the stage contract
-are usable today. 0.2 adds the picture stages: subject matte, skin evening, background blur, camera overlay, motion
-graphics, thumbnail cut-outs and on-screen redaction, each with its own qa gates. Some stages are still simple working
-versions with the stronger tool on the roadmap (marked above and in each stage page). Next is 0.3: more formats
-(podcast, gameplay, vertical-first, screen zoom) and a fast review loop. See [ROADMAP.md](ROADMAP.md) and
-[CHANGELOG.md](CHANGELOG.md).
+Pre-alpha, under heavy development (v0.x). The CLI, the JSON contract (`rushes contract --json`), the profile format,
+the stage contract and the output layout work today, and any 0.x minor release may change them in breaking ways; the
+changelog says what changed and how to migrate. 1.0 comes only once the pipeline is stable and proven on real videos,
+not on a date. The picture stages (subject matte, skin evening, background blur, camera overlay, motion graphics,
+thumbnail cut-outs, on-screen redaction) each have their own QA gates. Some stages are still simple working versions
+with the stronger tool on the roadmap (marked above and in each stage page). What each release added is in
+[CHANGELOG.md](CHANGELOG.md); what comes next is in [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 

@@ -35,4 +35,4 @@ scripts/scrub_check.sh        # must pass before every commit
 4. A stage declares every profile section or key it reads in `@stage(reads=...)`; the cache depends on it.
 5. Uploaders always send privacy explicitly, default private, read it back; public needs an explicit flag; tests cover it.
 6. No personal data, hostnames, absolute home paths, secrets or tracking links anywhere in the repository.
-7. Only CC0 / public-domain media, with a MANIFEST.md.
+7. Only CC0 / public-domain media (US government works such as NASA footage count), with a MANIFEST.md.

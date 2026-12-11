@@ -4,6 +4,9 @@ The detailed design and the phased plan (v0.2 visual quality, v0.3 formats, v0.4
 launch) are in [docs/design/DESIGN.md](docs/design/DESIGN.md) and [docs/design/PLAN.md](docs/design/PLAN.md). This page
 is the short summary.
 
+Rushes is pre-alpha. Every 0.x minor release may break the CLI, profiles or output layout. 1.0 comes only once the
+pipeline is stable and proven on real videos; there is no date for it.
+
 The plan with every task and its acceptance test is [docs/design/PLAN.md](docs/design/PLAN.md); this page tracks
 what has shipped and what is next. Released versions and their changes: [CHANGELOG.md](CHANGELOG.md).
 

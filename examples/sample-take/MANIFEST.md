@@ -12,4 +12,5 @@ talk to the editor ("Oops, let me say that again.") and long pauses, so every wo
 The transcript is committed so tests and CI run without an ASR model; delete it to make Rushes transcribe the take itself.
 
 Rules for any media added to this repository: CC0 or public domain only, provenance recorded in a MANIFEST.md like this
-one, and never footage of a real, identifiable person without a written release.
+one, and never footage of a real, identifiable person without a written release. The one exception is the README's
+public-domain NASA example (US government footage, maintainer decision 2026-12-10; see docs/assets/demo/MANIFEST.md).
