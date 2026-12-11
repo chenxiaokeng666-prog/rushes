@@ -24,7 +24,7 @@ from ..audiolab import dynamics_gates, measure
 from ..gatehelp import explain, failure, track_hint
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import from_dicts, intro_frame_range, output_fps, words_in_pieces
-from ..util import log, run, stderr_of, which
+from ..util import filter_script_flag, log, run, stderr_of, which
 
 
 def splice_graph(pieces: list[dict], fade_ms: int) -> str:
@@ -153,7 +153,7 @@ def splice(
                 "-y",
                 "-i",
                 src,
-                "-filter_complex_script",
+                filter_script_flag(),
                 gf,
                 "-map",
                 "[out]",

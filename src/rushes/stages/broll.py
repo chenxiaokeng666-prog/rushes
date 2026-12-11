@@ -28,7 +28,7 @@ from ..media import cfr_filter, count_frames, output_colour, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..render import ff
 from ..timeline import from_dicts, output_fps
-from ..util import log
+from ..util import filter_script_flag, log
 from .picture import fit_chain
 
 DIR = "broll"
@@ -149,7 +149,7 @@ def render_clip(
     cmd = ["ffmpeg", "-v", "error", "-y", "-nostdin"]
     for i in inputs:
         cmd += i
-    cmd += ["-filter_complex_script", str(gf), "-map", "[v]", "-an", *enc.cargs, *colour.args()]
+    cmd += [filter_script_flag(), str(gf), "-map", "[v]", "-an", *enc.cargs, *colour.args()]
     cmd += ["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-frames:v", str(n), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:

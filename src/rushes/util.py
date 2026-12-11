@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -60,6 +61,27 @@ def out(cmd: Iterable[Any], **k: Any) -> str:
 
 def stderr_of(cmd: Iterable[Any]) -> str:
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True).stderr
+
+
+def ffmpeg_major(version_line: str) -> int | None:
+    """Major version from the first line of ``ffmpeg -version``; None for git snapshots and unknown builds."""
+    m = re.match(r"\s*ffmpeg version n?(\d+)\.", version_line)
+    return int(m.group(1)) if m else None
+
+
+@lru_cache(maxsize=1)
+def filter_script_flag() -> str:
+    """The ffmpeg option that reads a ``-filter_complex`` graph from a file.
+
+    FFmpeg 7 added ``-/filter_complex <file>`` and FFmpeg 8 removed ``-filter_complex_script``; 6.x (Ubuntu 24.04)
+    only has the old one. Git snapshots and unparsable versions are new builds, so they get the new form.
+    """
+    try:
+        first = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "-/filter_complex"
+    major = ffmpeg_major(first.splitlines()[0] if first else "")
+    return "-filter_complex_script" if major is not None and major < 7 else "-/filter_complex"
 
 
 def which(name: str) -> str | None:

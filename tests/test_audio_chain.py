@@ -225,10 +225,10 @@ def _filters(calls: list[list]) -> list[str]:
     out = []
     for argv in calls:
         a = [str(v) for v in argv]
-        for flag in ("-af", "-filter_complex_script"):
+        for flag in ("-af", "-filter_complex_script", "-/filter_complex"):
             if flag in a:
                 v = a[a.index(flag) + 1]
-                v = Path(v).read_text() if flag == "-filter_complex_script" else v
+                v = Path(v).read_text() if flag != "-af" else v
                 out.append(re.sub(r"measured_\w+=[-\d.inf]+|offset=[-\d.]+", "<m>", v))
     return out
 

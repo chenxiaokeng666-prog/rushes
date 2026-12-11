@@ -32,7 +32,7 @@ from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render import ff
 from ..timeline import from_dicts, load_pieces, output_fps
-from ..util import log
+from ..util import filter_script_flag, log
 from .broll import broll_input, load_spans
 from .matte import _coverage, _has_face, rush_frames
 
@@ -186,7 +186,7 @@ def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: fl
     graph += ";" + "".join(f"[s{k}]" for k in range(len(sources))) + f"concat=n={len(sources)}:v=1:a=0[v]"
     gf = dst.with_suffix(".filter")
     gf.write_text(graph)
-    cmd += ["-filter_complex_script", str(gf), "-map", "[v]", "-an", *enc.cargs, *colour.args()]
+    cmd += [filter_script_flag(), str(gf), "-map", "[v]", "-an", *enc.cargs, *colour.args()]
     cmd += ["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-frames:v", str(n), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:

@@ -16,7 +16,7 @@ from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
 from ..timeline import Piece
-from ..util import log
+from ..util import filter_script_flag, log
 from . import ff
 from .camera import Seg, move_filter
 from .compose import apply_dissolves, ass_filter, run_chain
@@ -159,7 +159,7 @@ def encode(
         for i in inputs:
             cmd += i
         cmd += [
-            *("-i", str(audio), "-filter_complex_script", str(gf), "-map", "[v]", "-map", f"{len(inputs)}:a"),
+            *("-i", str(audio), filter_script_flag(), str(gf), "-map", "[v]", "-map", f"{len(inputs)}:a"),
             *cargs,
             *(colour.args() if colour else []),
             *("-r", rate, "-frames:v", str(frames)),

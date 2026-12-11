@@ -30,6 +30,7 @@ from ..media import (
 )
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
+from ..util import filter_script_flag
 from . import ff
 from .camera import Seg, move_filter
 from .windows import Window
@@ -339,7 +340,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
     cmd = ["ffmpeg", "-v", "error", "-y", "-copyts", "-start_at_zero"]
     for i in inputs:
         cmd += i
-    cmd += ["-filter_complex_script", str(gf), "-map", "[v]", "-an", *enc.cargs, *S.col.args()]
+    cmd += [filter_script_flag(), str(gf), "-map", "[v]", "-an", *enc.cargs, *S.col.args()]
     cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", "-frames:v", str(n), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:
