@@ -33,6 +33,7 @@ Every command takes --json: one envelope object on stdout, logs on stderr (see d
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import stat
@@ -302,8 +303,18 @@ def cmd_profile(args: argparse.Namespace) -> int:
         return 0
     if a == "explain":
         rows = P.explain(prof)
-        keys = args.keys or []
-        rows = [r for r in rows if not keys or any(r[0] == k or r[0].startswith(k + ".") for k in keys)]
+        if args.keys:
+            selected = set()
+            for key in args.keys:
+                matches = {name for name, _, _ in rows if name == key or name.startswith(key + ".")}
+                if not matches:
+                    candidates = {name for name, _, _ in rows}
+                    candidates.update(name[:i] for name, _, _ in rows for i, char in enumerate(name) if char == ".")
+                    hint = difflib.get_close_matches(key, sorted(candidates), n=1)
+                    fix = f"did you mean '{hint[0]}'?" if hint else "see docs/profile-reference.md"
+                    raise RushesError("usage", f"unknown key or section '{key}' for --keys ({fix})", fix=fix)
+                selected.update(matches)
+            rows = [r for r in rows if r[0] in selected]
         _out(
             args,
             [{"key": k, "value": v, "from": s} for k, v, s in rows],
