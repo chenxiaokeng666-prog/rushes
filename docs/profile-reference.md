@@ -13,7 +13,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `description` | string | One line: what kind of video this profile is for. |
 | `extends` | string | Profile this one builds on; only differences need to be written. |
 | `brand` | string | Path to a brand.toml (fonts, colours, logo, links), relative to this profile file. |
-| `platforms` | array | Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo). |
+| `platforms` | array | Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo, linkedin). |
 | `changelog` | array | One line per edit, newest last, so the format's evolution stays readable. |
 
 ## [stages]
