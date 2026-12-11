@@ -32,7 +32,10 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   expect((await req).postDataJSON()).toEqual({ profile: 'talking-head', signoff: true });
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
   // The mock replays the recorded run: a picture stage starts and reports its device and frames.
-  await expect(page.getByLabel(/^(matte|skin|bokeh|render): running$/)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByLabel(/^(matte|skin|bokeh|render): running/)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('live-speed')).not.toHaveText('–');
+  await expect(page.getByTestId('stage-left')).not.toHaveText('–');
+  await expect(page.getByTestId('run-left')).not.toHaveText('–');
   await expect(page.getByLabel('Live frame').locator('img').first()).toBeVisible();
   await page.getByRole('button', { name: 'Pause' }).click();
   await expect(page.getByText('Paused', { exact: true })).toBeVisible();
@@ -64,7 +67,7 @@ test('agent panel: deciding between, and pick this instead', async ({ page }) =>
   const deciding = page.getByRole('region', { name: 'Deciding between' });
   await expect(deciding).toBeVisible({ timeout: 20_000 });
   await deciding.getByRole('button', { name: 'Pick this instead' }).first().click();
-  await expect(page.getByRole('status').filter({ hasText: 'Asked the agent to use' })).toBeVisible();
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Asked the agent to use' })).toBeVisible();
   page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
 });
@@ -75,7 +78,7 @@ test('look sliders render a draft (polled, no events) and switch the player to i
   await waitIdle(page);
   await page.getByRole('button', { name: 'Look', exact: true }).click();
   await page.getByRole('button', { name: /Preview draft/ }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Draft ready' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Draft ready' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('tab', { name: /Draft/ })).toHaveAttribute('aria-selected', 'true');
 });
 

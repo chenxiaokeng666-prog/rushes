@@ -81,6 +81,32 @@ def test_after_hook_sting_audio_replaces_the_timeline_gap(tmp_path):
     np.testing.assert_allclose(got[: round(0.9 * SR)], edit[: round(0.9 * SR)], atol=1e-6)
 
 
+def test_after_hook_audio_lets_the_presenter_tail_finish_under_the_sting(tmp_path):
+    from rushes.stages.audio import _insert_intro_audio
+
+    t = np.arange(round(4 * SR)) / SR
+    edit = (0.08 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    edit[SR : round(2.5 * SR)] = 0
+    mix = tmp_path / "edit.wav"
+    sf.write(mix, edit, SR, subtype="FLOAT")
+    sting = tmp_path / "sting.wav"
+    sf.write(sting, (0.08 * np.sin(2 * np.pi * 880 * np.arange(round(1.5 * SR)) / SR)).astype(np.float32), SR)
+    presenter = np.zeros(3 * SR, np.float32)
+    presenter[SR : round(1.25 * SR)] = 0.12 * np.sin(2 * np.pi * 330 * np.arange(round(0.25 * SR)) / SR)
+    voice = tmp_path / "voice.wav"
+    sf.write(voice, presenter, SR, subtype="FLOAT")
+    edl = {
+        "intro": {"place": "after_hook", "at_frame": 30, "at_take": 1.0, "frames": 45},
+        "runtime": 4.0,
+    }
+    _insert_intro_audio(mix, sting, edl, 30.0, 0.2, voice)
+    got, _sr = sf.read(mix, dtype="float32")
+    head = got[SR : round(1.06 * SR)]
+    freq = np.fft.rfftfreq(len(head), 1 / SR)[np.argmax(np.abs(np.fft.rfft(head)))]
+    assert freq == pytest.approx(330, abs=20)
+    assert np.max(np.abs(got[round(1.3 * SR) : round(2.3 * SR)])) > 0.05  # the sting still fills the slot
+
+
 def test_audio_stage_sends_a_sting_bearing_timeline_to_the_finish_chain(tmp_path, ctx_factory, monkeypatch):
     import shutil
 

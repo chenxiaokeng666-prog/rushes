@@ -227,9 +227,21 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   batch receives several ordered frames per call (`RUSHES_MATTE_BATCH`; otherwise 4 frames by default, 8 on a GPU
   with at least 24 GB). The worker advertises that limit and its frame-memory budget; before a request runs the client
   and worker derive the same effective width from those settings and the resolved model/source geometry. Batch
-  boundaries restart at every piece, including pieces sharing one transport job. The effective width is included in
-  the range-cache engine fingerprint and recorded in `state.json` as `engines[].cache_material.inference_batch`, so
-  different widths never share cached bytes. A fixed-batch ONNX export safely falls back to one-frame calls.
+  boundaries restart at every piece, including pieces sharing one transport job. The batch is a performance setting,
+  not part of the result: CUDA kernels differ per batch shape, so alpha may differ at the ULP level between widths
+  (measured within one 8-bit code), and the range cache treats every width as the same result (it is not in the
+  engine fingerprint). The requested width is recorded in `state.json` as `engines[].cache_material.inference_batch`
+  and the widths the worker actually used as `engines[].worker_inference_batches`, for diagnostics only. Precision,
+  model and stride stay in the key. A fixed-batch ONNX export safely falls back to one-frame calls.
+- **CUDA precision is explicit and guarded.** `matte.params.precision = "auto"` resolves to fp16 on a CUDA worker
+  that advertises `onnxconverter-common`, otherwise fp32; the concrete precision and converter version enter the
+  range-cache fingerprint and are recorded in `state.json`. The worker caches the converted ONNX beside the
+  source model by source SHA and converter version. On its first frame it compares fp16 with a low-memory CPU fp32
+  reference (avoiding two resident CUDA sessions) and falls back to fp32 CUDA when the mean drift exceeds 0.5/255, the
+  99.9th-percentile drift exceeds 4/255, any pixel drifts more than 64/255, or fp16 is not finite. `matte.params.cuda_algo` selects exhaustive or heuristic cuDNN search.
+  `matte.params.trt = true` opts into TensorRT and its models-cache engine cache; leave it off unless minutes of
+  first-build latency are acceptable. Verify the worker stream contains `onnxruntime providers`, `effective precision`,
+  and `fp16 numerics check`, and verify `state.json` `engines[].cache_material.precision`.
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so an
   input (a whole file for other engines) is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the
@@ -243,10 +255,39 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   probes and wakes a worker at most once, not once per cache key. The command line starts a new process per run, so
   this never goes stale there. A long-lived program that uses Rushes as a library (a service, a notebook) and wants a
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
-- **Only stages that asked.** A disabled stage's cache key never contacts the worker, and the thumbnails cut-out uses
-  the worker only when `matte.enabled = true`; with matte off it runs its one still per candidate locally.
-- **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
-  seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
+- **Only work that is needed.** A disabled stage's cache key never contacts the worker. The thumbnail cut-out is an
+  independent portrait-matte consumer and may use a configured worker even when the full-video matte stage is off.
+- **One model configuration on the GPU.** Jobs with the same engine, backend and params share the worker's model
+  session (a run's pipelined pieces overlap); a job with a different configuration is told it is queued and waits,
+  and on its turn the previous sessions are released before its own are built, so two configurations never compete
+  for device memory. The worker log (stderr) has a line per job start and end with the GPU memory in use, and every
+  engine log line (per-piece timings, the fp16 self-check) prefixed with the job id. A job that ends by cancellation
+  (client request, lease expired, client disconnected) or an error releases the sessions when no other job shares its
+  configuration, and logs the GPU memory after the release; a normal finish keeps them for the run's next piece.
+- **The batch follows free GPU memory.** A desktop GPU's memory is shared with its owner's apps, and on Windows a
+  batch that no longer fits does not fail: it spills into shared system memory and crawls (BiRefNet portrait fp16 at
+  batch 4 ran at about 26 s a frame instead of 1.5 s with 15.8 of 16 GB in use). When a matte job starts on CUDA the
+  worker reads the free device memory (`nvidia-smi --query-gpu=memory.free,memory.total`) and uses the largest batch,
+  up to the client's, whose frames fit it plus what its own session already holds, less a 1024 MiB margin
+  (`rushes.engines.matte.VRAM_MARGIN_MIB`). BiRefNet's estimate is about 2900 MiB a frame in fp16 and 5900 MiB in
+  fp32 at 1024 px, four times that at 2048 px (`matte_birefnet.BATCH_FRAME_MIB`). Every job logs
+  `inference batch N (requested M): F MiB free, ...`; a smaller batch, or not even one frame fitting, is also sent to
+  the client as a warning event of the matte stage (once per change, not per piece). The model is never switched on
+  the worker: that would change the result under the same cache key; choose `matte.params.model = "general-lite"` on
+  the client when the GPU is that short.
+- **A crawl halves the batch.** If inference stays slower than 5 s a frame for 30 s (`RUSHES_MATTE_SLOW_S_PER_FRAME`,
+  `RUSHES_MATTE_SLOW_SUSTAIN_S` on the worker; the first call at each batch width is warm-up and not counted), the
+  worker halves the batch for the rest of the job, down to 1, and sends the warning `matte on the remote GPU slowed
+  to X s/frame (likely VRAM pressure: N MiB free); batch 4 -> 2`. Later jobs of the same session keep the smaller
+  batch for 10 minutes. Each job logs `inference batches used: 4, 2` and sends them to the client for the stage
+  record; the cache key does not change (see above).
+- **Leases and cancellation.** A protocol-3 client gives every job an id and a 90-second lease, renewed every 5
+  seconds (a client machine thrashing on memory once delayed its heartbeats past the old 20 s lease and failed a
+  matte 135 s into a piece). Heartbeats failing for half the lease log a warning. When the worker ends a job because
+  its lease expired and this client did not cancel it, the client leases the same request again under a new job id,
+  up to twice, with a warning event each time; it never falls back to a local backend for this. Errors name their
+  side: `worker ended the job: lease expired: no heartbeat for N s` (or `client request`, `client disconnected`), or
+  `cancelled by this Rushes (<why>)`. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
   trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed
   DELETE once, and never cancels another run that shares the process-global client. Thus lease expiry remains the
   backstop when DELETE fails. It stops matte decode and inference no later than the current model call plus the

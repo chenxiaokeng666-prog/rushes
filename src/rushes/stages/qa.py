@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import io
 import json
 import math
 import re
@@ -45,15 +46,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from PIL import Image
+
 from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import BOOM_SOURCE_RISE, dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
+from ..contract import RushesError
 from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
-from ..timeline import from_dicts, output_fps
+from ..screen import frame_gates, ocr_boxes
+from ..timeline import from_dicts, master_offset_s, output_fps, video_delay_ms
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
@@ -297,6 +303,83 @@ def sound_gates(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ picture detectors
 
 
+def flat_frame_indices(frames: np.ndarray, max_std: float = 1.5, max_range: float = 5.0) -> list[int]:
+    """Indices of blank/near-uniform RGB or gray frames at a small QA proxy size."""
+    if frames.size == 0:
+        return []
+    flat = frames.reshape(len(frames), -1).astype(np.float32)
+    spread = np.percentile(flat, 99, axis=1) - np.percentile(flat, 1, axis=1)
+    return np.flatnonzero((flat.std(axis=1) <= max_std) & (spread <= max_range)).astype(int).tolist()
+
+
+def soft_edge_metric(frames: np.ndarray, boundary: int, radius: int) -> dict:
+    """Difference spike at one insert boundary; a dissolve spreads change across its neighbourhood."""
+    lo, hi = max(0, boundary - radius), min(len(frames), boundary + radius)
+    sample = frames[lo:hi].astype(np.float32)
+    diffs = np.mean(np.abs(np.diff(sample, axis=0)), axis=tuple(range(1, sample.ndim))) if len(sample) > 1 else np.array([])
+    k = boundary - lo - 1
+    at = float(diffs[k]) if 0 <= k < len(diffs) else math.inf
+    nearby = np.delete(diffs, k) if 0 <= k < len(diffs) else diffs
+    baseline = float(np.median(nearby)) if nearby.size else 0.0
+    spread = int(np.count_nonzero(diffs >= max(6.0, at * 0.45))) if math.isfinite(at) else 0
+    hard = not math.isfinite(at) or (at > max(12.0, baseline * 2.5 + 2.0) and spread < 2)
+    return {"frame": boundary, "difference": round(at, 3), "nearby_median": round(baseline, 3), "hard": hard}
+
+
+def _qa_gray_frames(path: Path, width: int = 96) -> np.ndarray:
+    """Decode one small gray frame per master frame for blank and insert-edge gates."""
+    v = video_stream(probe(path)) or {}
+    sw, sh = int(v.get("width") or 0), int(v.get("height") or 0)
+    if not sw or not sh:
+        return np.empty((0, 0, 0), np.uint8)
+    height = max(2, round(sh * width / sw / 2) * 2)
+    raw = run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-an",
+            "-vf",
+            f"scale={width}:{height}:flags=area,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+    ).stdout
+    n = len(raw) // (width * height)
+    return np.frombuffer(raw[: n * width * height], np.uint8).reshape(n, height, width)
+
+
+def insert_picture_gates(r: QARun, frames: np.ndarray) -> None:
+    edges = list(r.master_json.get("insert_edges") or [])
+    # the edit's own fade-up from / fade-down to black (edl fade_in_s / fade_out_s) is asked for: not a blank frame
+    off = round(master_offset_s(r.edl, r.master_json) * r.fps)
+    runtime_frames = round(float(r.edl.get("runtime") or 0.0) * r.fps)
+    fade_in = math.ceil(float(r.edl.get("fade_in_s") or 0.0) * r.fps)
+    fade_out = math.ceil(float(r.edl.get("fade_out_s") or 0.0) * r.fps)
+    faded = set(range(off, off + fade_in)) | set(range(off + runtime_frames - fade_out, off + runtime_frames))
+    blank = [i for i in flat_frame_indices(frames) if i not in faded]
+    boundaries = [int(e["frame"]) for e in edges]
+    near = [i for i in blank if any(abs(i - b) <= round(0.5 * r.fps) for b in boundaries)]
+    r.gates["no_blank_frames"] = not blank
+    r.info["blank_frames"] = {
+        "count": len(blank),
+        "first": [{"frame": i, "time": round(i / r.fps, 3)} for i in blank[:20]],
+        "near_insert": near[:20],
+    }
+    if not edges:
+        return
+    requested_hard = float(r.master_json.get("bumper_transition_s") or 0.0) <= 0
+    measured = [soft_edge_metric(frames, int(e["frame"]), max(3, int(e.get("transition_frames") or 2))) for e in edges]
+    r.gates["soft_insert_edges"] = requested_hard or all(not m["hard"] and not e.get("hard") for m, e in zip(measured, edges))
+    r.info["insert_edges"] = {"requested_hard": requested_hard, "measured": measured}
+
+
 def picture_detector_gates(r: QARun) -> None:
     Q = r.Q
     vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
@@ -310,6 +393,312 @@ def picture_detector_gates(r: QARun) -> None:
         fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
         r.info["freeze_starts"] = fr
         r.gates["no_freeze"] = not fr
+    insert_picture_gates(r, _qa_gray_frames(r.master))
+
+
+# ------------------------------------------------------------------------------------------------ lip sync on full-frame presenter shots
+
+LIP_SYNC_TOLERANCE_MS = 67  # two frames at 30 fps
+LIP_SYNC_MIN_WINDOW_S = 6.0
+LIP_SYNC_MAX_WINDOW_S = 12.0
+LIP_SYNC_MAX_WINDOWS = 6
+
+
+def edl_presenter_appearances(edl: dict, analysis: dict, fps: float) -> list[dict]:
+    """Full-frame presenter bodies for a single-picture edit, derived from kept main-rush pieces and its face track."""
+    track = ((analysis or {}).get("rushes") or {}).get("main") or {}
+    faces = track.get("faces") or []
+    if not track.get("face_engine") or not faces:
+        return []
+    bodies: list[list[int]] = []
+    for piece in from_dicts(edl.get("pieces") or [], fps):
+        if piece.rush != "main" or piece.frames <= 0:
+            continue
+        inside = [sample for sample in faces if piece.src0 <= float(sample.get("t", -1e30)) < piece.src1]
+        if not inside:
+            inside = [min(faces, key=lambda sample: abs(float(sample.get("t", -1e30)) - (piece.src0 + piece.src1) / 2))]
+        if not any(sample.get("box") is not None for sample in inside):
+            continue
+        if bodies and bodies[-1][1] == piece.f0:
+            bodies[-1][1] = piece.f1
+        else:
+            bodies.append([piece.f0, piece.f1])
+    return [{"body": body} for body in bodies]
+
+
+def lip_sync_ranges(layout: dict, fps: float, master_head_s: float) -> list[tuple[float, float]]:
+    """Up to six >=6 s full-frame layout bodies, in master time, each capped at 12 s around its centre."""
+    out = []
+    for appearance in layout.get("appearances") or []:
+        f0, f1 = (appearance.get("body") or (appearance.get("f0"), appearance.get("f1")))[:2]
+        if f0 is None or f1 is None:
+            continue
+        duration = (int(f1) - int(f0)) / fps
+        if duration + 1e-9 < LIP_SYNC_MIN_WINDOW_S:
+            continue
+        window = min(LIP_SYNC_MAX_WINDOW_S, duration)
+        start = int(f0) / fps + (duration - window) / 2 + master_head_s
+        out.append((start, window))
+        if len(out) >= LIP_SYNC_MAX_WINDOWS:
+            break
+    return out
+
+
+def lip_sync_gate(r: QARun) -> None:
+    """Probe the master's full-frame camera appearances; skip when no suitable face shot or landmarker exists."""
+    layout = r.art("work/layout.json", "layout", {}) or {}
+    picture = r.art("work/picture.json", "picture", {}) or {}
+    if not layout.get("appearances") and picture.get("layout") == "single":
+        analysis = r.art("work/analysis.json", "analysis", {}) or {}
+        layout = {**layout, "appearances": edl_presenter_appearances(r.edl, analysis, r.fps)}
+    ranges = lip_sync_ranges(layout, r.fps, master_offset_s(r.edl, r.master_json))
+    if not ranges:
+        r.info["lip_sync"] = "not checked (no full-frame presenter shot at least 6 s long)"
+        return
+    from ..models import model_path  # noqa: PLC0415
+    from ..sync_probe import LANDMARKER_MODEL, NATURAL_LEAD_MS, measure, measurement_summary  # noqa: PLC0415
+
+    try:
+        landmarker = model_path(LANDMARKER_MODEL)
+    except RushesError as e:
+        r.info["lip_sync"] = f"not checked ({e.message}; {e.fix})"
+        return
+    try:
+        result = measure(r.master, landmarker=landmarker, ranges=ranges, allow_fallback=False)
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        r.info["lip_sync"] = f"not checked (face-landmarker probe unavailable: {e})"
+        return
+    summary = measurement_summary(result)
+    need = min(2, len(ranges))
+    confident = (
+        result.get("lag_ms") is not None
+        and int(result.get("used") or 0) >= need
+        and result.get("spread_frames") is not None
+        and float(result["spread_frames"]) <= 2
+    )
+    if not confident:
+        r.info["lip_sync"] = summary | {"status": "not checked", "reason": "no confident face/voice lag"}
+        return
+    lag = float(result["lag_ms"])
+    delta = lag - NATURAL_LEAD_MS
+    ok = abs(delta) <= LIP_SYNC_TOLERANCE_MS
+    info = summary | {
+        "value_ms": lag,
+        "target_ms": NATURAL_LEAD_MS,
+        "difference_ms": round(delta),
+        "tolerance_ms": LIP_SYNC_TOLERANCE_MS,
+    }
+    r.gates["lip_sync"] = ok
+    if not ok:
+        ing = r.art("work/ingest.json", "ingest", {}) or {}
+        role = "cam" if ing.get("cam") else "main"
+        current = video_delay_ms(ing, role)
+        residual_frames = round(delta * r.fps / 1000.0)
+        suggested = round(current + residual_frames * 1000.0 / r.fps)
+        setting = f"rushes.{role}.video_delay_ms = {suggested}"
+        info["suggested_override"] = setting
+        log(
+            f"qa: lip_sync failed: master jaw/voice lag {lag:+g} ms, expected {NATURAL_LEAD_MS:+d} +/- "
+            f"{LIP_SYNC_TOLERANCE_MS} ms; try {setting} and re-render"
+        )
+    r.info["lip_sync"] = info
+
+
+def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
+    """A small RGB master frame for screen-only QA, or None when this sample cannot be decoded."""
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        v = video_stream(probe(path)) or {}
+        sw, sh = int(v.get("width") or 0), int(v.get("height") or 0)
+        if not sw or not sh:
+            return None
+        w, h = min(width, sw), max(2, round(sh * min(width, sw) / sw / 2) * 2)
+        raw = run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                f"{max(0.0, t):.6f}",
+                "-i",
+                path,
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                f"scale={w}:{h}:flags=area",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "-",
+            ],
+            capture_output=True,
+        ).stdout
+        return Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else None
+    except Exception:  # noqa: BLE001 - record unmeasured evidence rather than crashing on one sample
+        return None
+
+
+def _normal_ocr_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text).casefold())
+
+
+def caption_ocr_matches(intended: str, got: str) -> bool | None:
+    """Does OCR of a card agree with its intended text? True when the intended characters appear in reading order
+    (stray marks from the plate's edge allowed) or nearly so (one misread glyph in ten); None when OCR read nothing
+    (an unreadable stylised face: contrast alone decides); False for different text (the garbled "24 -7" class)."""
+    a, b = _normal_ocr_text(intended), _normal_ocr_text(got)
+    if not b:
+        return None
+    if not a:
+        return False
+    if a in b:
+        return True
+    import difflib  # noqa: PLC0415
+
+    best = max(
+        (difflib.SequenceMatcher(None, a, b[i : i + len(a)]).ratio() for i in range(max(1, len(b) - len(a) + 1))),
+        default=0.0,
+    )
+    return best >= 0.9 and len(b) <= 2 * len(a) + 6
+
+
+def caption_contrast_ratio(rgb: np.ndarray) -> float:
+    """Robust WCAG-like light/dark ratio inside a tight caption box (glyphs against its opaque plate)."""
+    if rgb.size == 0:
+        return 0.0
+    x = rgb.astype(np.float32) / 255.0
+    x = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    lum = x[..., 0] * 0.2126 + x[..., 1] * 0.7152 + x[..., 2] * 0.0722
+    dark, light = np.percentile(lum, (10, 99))
+    return float((light + 0.05) / (dark + 0.05))
+
+
+def caption_plate_crop(image):  # noqa: ANN001, ANN202
+    """Tight crop of the opaque dark plate, excluding busy-screen text inside the conservative placement box."""
+    from scipy import ndimage as ndi  # noqa: PLC0415
+
+    rgb = np.asarray(image.convert("RGB"))
+    if rgb.size == 0:
+        return image
+    mask = rgb.astype(np.float32).mean(axis=2) < 70
+    labels, count = ndi.label(mask)
+    if count <= 0:
+        return image
+    ids, sizes = np.unique(labels[labels > 0], return_counts=True)
+    chosen = int(ids[int(np.argmax(sizes))])
+    yy, xx = np.where(labels == chosen)
+    if len(xx) < max(4, round(rgb.shape[0] * rgb.shape[1] * 0.05)):
+        return image
+    return image.crop((int(xx.min()), int(yy.min()), int(xx.max()) + 1, int(yy.max()) + 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _rapidocr_engine():  # noqa: ANN202
+    try:
+        from rapidocr import RapidOCR  # noqa: PLC0415
+
+        return RapidOCR()
+    except (ImportError, RuntimeError):
+        return None
+
+
+def caption_ocr_text(image) -> tuple[str, str | None]:  # noqa: ANN001
+    """OCR text and engine, or ``("", None)`` when neither optional OCR backend is available."""
+    engine = _rapidocr_engine()
+    if engine is not None:
+        try:
+            result = engine(np.asarray(image.convert("RGB")))
+            if hasattr(result, "txts"):
+                texts = result.txts or []
+                if texts:
+                    return " ".join(str(x) for x in texts), "rapidocr"
+            else:
+                rows = result[0] if isinstance(result, tuple) else result
+                texts = [str(row[1]) for row in rows or [] if len(row) > 1]
+                if texts:
+                    return " ".join(texts), "rapidocr"
+        except Exception:  # noqa: BLE001 - fall through to the other optional backend
+            pass
+    boxes, backend = ocr_boxes(image)
+    if backend == "tesseract":
+        return " ".join(str(b.get("text") or "") for b in boxes), backend
+    return "", None
+
+
+def captions_render_gate(r: QARun, captions: dict) -> None:
+    """Sample every emphasis card's opaque hold: measured contrast always; intended OCR when an extra is available."""
+    if captions.get("mode") != "emphasis" or not captions.get("cues"):
+        return
+    cues = captions.get("cues") or []
+    placed = (captions.get("placement") or {}).get("cues") or []
+    offset = master_offset_s(r.edl, r.master_json)
+    minimum = float(r.Q.get("caption_min_contrast", 4.5))
+    checks = []
+    for k, cue in enumerate(cues):
+        if k >= len(placed) or not placed[k].get("box"):
+            checks.append({"text": cue.get("text"), "pass": False, "problem": "no rendered card region"})
+            continue
+        t0, t1 = float(cue["t0"]), float(cue["t1"])
+        frame = _screen_sample(r.master, offset + (t0 + t1) / 2)
+        if frame is None:
+            checks.append({"text": cue.get("text"), "pass": False, "problem": "hold frame did not decode"})
+            continue
+        x, y, w, h = (float(v) for v in placed[k]["box"])
+        crop = frame.crop(
+            (
+                max(0, round(x * frame.width)),
+                max(0, round(y * frame.height)),
+                min(frame.width, round((x + w) * frame.width)),
+                min(frame.height, round((y + h) * frame.height)),
+            )
+        )
+        ocr_crop = caption_plate_crop(crop)
+        ratio = caption_contrast_ratio(np.asarray(ocr_crop.convert("RGB")))
+        if 0 < ocr_crop.height < 96:
+            from PIL import Image  # noqa: PLC0415
+
+            ocr_crop = ocr_crop.resize((max(1, round(ocr_crop.width * 96 / ocr_crop.height)), 96), Image.Resampling.LANCZOS)
+        got, engine = caption_ocr_text(ocr_crop)
+        agree = caption_ocr_matches(str(cue.get("text") or ""), got) if engine is not None else None
+        matched = agree is not False
+        checks.append(
+            {
+                "text": cue.get("text"),
+                "time": round(offset + (t0 + t1) / 2, 3),
+                "contrast": round(ratio, 2),
+                "minimum": minimum,
+                "ocr": {"engine": engine or "skipped (OCR extra not installed)", "text": got, "match": agree},
+                "pass": ratio >= minimum and matched,
+            }
+        )
+    r.gates["captions_render"] = bool(checks) and all(c["pass"] for c in checks)
+    r.info["captions_render"] = checks
+
+
+def screen_master_gates(r: QARun) -> None:
+    """Gate rendered screen readability and remaining browser/OS chrome on sampled screen segments."""
+    doc = r.art("work/screen.json", "screen", None)
+    if not doc or not doc.get("enabled") or not doc.get("segments"):
+        return
+    spans = doc.get("segments") or []
+    picks = np.linspace(0, len(spans) - 1, min(7, len(spans))).round().astype(int)
+    times = [((int(spans[i]["f0"]) + int(spans[i]["f1"]) - 1) / 2) / r.fps for i in sorted(set(picks))]
+    frames = [f for t in times if (f := _screen_sample(r.master, t)) is not None]
+    box_sets = []
+    for frame in frames:
+        boxes, _engine = ocr_boxes(frame)
+        box_sets.append(boxes)
+    gates, info = frame_gates(frames, box_sets)
+    r.gates.update(gates)
+    r.info["screen"] = info | {
+        "content_rect": doc.get("content_rect"),
+        "crop_chrome": bool(doc.get("crop_chrome")),
+    }
 
 
 # ------------------------------------------------------------------------------------------------ edit, scan, text
@@ -408,6 +797,7 @@ def edit_gates(r: QARun) -> None:
     r.info["caption_lint"] = cj.get("lint", [])[:20]
     r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    captions_render_gate(r, cj)
     ok, tinfo = caption_timing_gate(ctx, r.fps, float(r.edl.get("runtime") or 0.0) or None)
     r.info.update(tinfo)
     r.gates["caption_timing"] = ok
@@ -431,6 +821,7 @@ def edges_gates(r: QARun) -> None:
     bus_p = ctx.w("voice_bus.wav")
     bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
     pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
+    head = float(edl.get("master_offset_s") or pad)  # a joined intro also gives the first word real lead room
     tpad = float(edl.get("tail_pad_s") or 0.0)  # the held last picture is not a bumper either
     sting = int(r.master_json.get("timeline_intro_frames") or 0)  # an after-hook sting is inside the edit, not a bumper
     bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps) - sting
@@ -453,6 +844,8 @@ def edges_gates(r: QARun) -> None:
             ]
         )
         black_ok = not [x for x in re.findall(r"black_start:([\d.]+)", e) if float(x) < 0.2]
+        if edl.get("edges", {}).get("needs_fade_in") and float(edl.get("fade_in_s") or 0.0) > 0:
+            black_ok = True  # the planned few-frame fallback is an intentional soft opening, not an accidental black edge
     hold_ok = None
     if pad > 0:  # what the render really joined in front, not what the cut planned
         hold_ok = int(r.master_json.get("intro_frames") or 0) == round(pad * r.fps)
@@ -469,10 +862,11 @@ def edges_gates(r: QARun) -> None:
         last_word_out_s=float(ow[-1][1]) if ow else runtime,
         bus_env=None if bumpers > 0 else bus,
         black_ok=black_ok,
-        lead_pad_s=pad,
+        lead_pad_s=head,
         hold_ok=hold_ok,
         tail_pad_s=tpad,
         tail_hold_ok=tail_hold_ok,
+        min_lead_s=float(r.Q.get("min_lead_s", edgelib.MIN_START_LEAD)),
     )
     r.info["edges"] = info
     if info["start"].get("unconfirmed_open"):
@@ -503,6 +897,7 @@ PICTURE_LAYER_GATES: list[StageGates] = [
     ),
     StageGates("skin", "rushes.stages.skin", "skin_gates"),
     StageGates("bokeh", "rushes.stages.bokeh", "bokeh_gates"),
+    StageGates("camoverlay", "rushes.stages.camoverlay", "camoverlay_gates"),
     StageGates("moves", "rushes.stages.moves", "moves_gates"),  # jitter, softness, jump-cut framing (PF1)
 ]
 
@@ -677,6 +1072,182 @@ def overlay_gates(
     return g, info
 
 
+def overlay_detail(frame: np.ndarray, box: dict | list | tuple) -> dict[str, float]:
+    """Variance and strong-edge density inside an overlay box, excluding its border.
+
+    Excluding the border is important: a perfectly empty dark card has a strong rectangular outline but no content.
+    """
+    h, w = frame.shape[:2]
+    x, y, bw, bh = _box(box)
+    inset_x, inset_y = max(1, round(bw * w * 0.06)), max(1, round(bh * h * 0.08))
+    x0, x1 = max(0, round(x * w) + inset_x), min(w, round((x + bw) * w) - inset_x)
+    y0, y1 = max(0, round(y * h) + inset_y), min(h, round((y + bh) * h) - inset_y)
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return {"variance": 0.0, "edge_density": 0.0}
+    rgb = crop[..., :3].astype(np.float32)
+    gray = rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
+    dx = np.abs(np.diff(gray, axis=1)) if gray.shape[1] > 1 else np.zeros((0,), dtype=np.float32)
+    dy = np.abs(np.diff(gray, axis=0)) if gray.shape[0] > 1 else np.zeros((0,), dtype=np.float32)
+    edges = int(np.count_nonzero(dx >= 18.0)) + int(np.count_nonzero(dy >= 18.0))
+    possible = dx.size + dy.size
+    return {
+        "variance": round(float(np.var(gray)), 3),
+        "edge_density": round(edges / max(1, possible), 6),
+    }
+
+
+def overlays_not_blank_gate(
+    samples: list[dict], min_variance: float = 20.0, min_edge_density: float = 0.004
+) -> tuple[bool, dict, dict]:
+    """Measure sampled graphics boxes and return the gate, facts, and one-pass trim instructions."""
+    measured, bad, heal = [], [], {}
+    for sample in samples:
+        detail = overlay_detail(sample["frame"], sample["box"])
+        blank = sample.get("visible", True) and detail["variance"] < min_variance and detail["edge_density"] < min_edge_density
+        rec = {k: sample[k] for k in ("id", "point", "frame_index") if k in sample} | detail | {"blank": blank}
+        measured.append(rec)
+        if not blank:
+            continue
+        bad.append(rec)
+        fix = heal.setdefault(sample["id"], {})
+        if sample["point"] == "intro":
+            fix["head_frames"] = max(int(fix.get("head_frames", 0)), int(sample.get("trim_frames", 3)))
+        elif sample["point"] == "outro":
+            fix["tail_frames"] = max(int(fix.get("tail_frames", 0)), int(sample.get("trim_frames", 3)))
+        else:
+            fix["drop"] = True
+    return not bad, {"samples": measured, "blank": bad}, heal
+
+
+def _master_frame(master: Path, at: float) -> np.ndarray:
+    p = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            f"{max(0.0, at):.6f}",
+            "-i",
+            str(master),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return np.asarray(Image.open(io.BytesIO(p.stdout)).convert("RGB"))
+
+
+def _overlay_frame(clip: Path, frame_i: int, fps: float) -> np.ndarray:
+    """One local RGBA graphics frame; unlike the master, this separates card detail from the picture underneath."""
+    p = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            f"{max(0, frame_i) / fps:.6f}",
+            "-i",
+            str(clip),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return np.asarray(Image.open(io.BytesIO(p.stdout)).convert("RGBA"))
+
+
+def _content_present(frame: np.ndarray, min_variance: float, min_edge_density: float) -> bool:
+    visible = frame.shape[2] < 4 or float(np.mean(frame[..., 3])) >= 8.0
+    detail = overlay_detail(frame, (0.0, 0.0, 1.0, 1.0))
+    return visible and (detail["variance"] >= min_variance or detail["edge_density"] >= min_edge_density)
+
+
+def overlays_not_blank(r: QARun, ovs: list[dict]) -> tuple[bool, dict, dict]:
+    """Sample graphics at the third intro frame, midpoint, and third frame before their outro."""
+    graphics = [o for o in ovs if o.get("owner") == "graphics" and o.get("box")]
+    if not graphics:
+        return True, {"samples": [], "blank": []}, {}
+    off, fps = master_offset_s(r.edl), r.fps
+    min_variance = float(r.Q.get("overlay_min_variance", 20.0))
+    min_edge_density = float(r.Q.get("overlay_min_edge_density", 0.004))
+    samples = []
+    cache: dict[int, np.ndarray] = {}
+    for o in graphics:
+        f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
+        points = {
+            "intro": min(f1 - 1, f0 + 2),
+            "mid": (f0 + f1 - 1) // 2,
+            "outro": max(f0, f1 - 3),
+        }
+        for point, frame_i in points.items():
+            if frame_i < f0 or frame_i >= f1:
+                continue
+            master_i = round(off * fps) + frame_i
+            if master_i not in cache:
+                cache[master_i] = _master_frame(r.master, master_i / fps)
+            clip_frame = _overlay_frame(Path(o["clip"]), frame_i - f0, fps) if o.get("clip") else cache[master_i]
+            samples.append(
+                {
+                    "id": o["id"],
+                    "point": point,
+                    "frame_index": frame_i,
+                    "trim_frames": 3,
+                    "box": (0.0, 0.0, 1.0, 1.0) if o.get("clip") else o["box"],
+                    "frame": clip_frame,
+                    "visible": clip_frame.shape[2] < 4 or float(np.mean(clip_frame[..., 3])) >= 8.0,
+                }
+            )
+    ok, info, heal = overlays_not_blank_gate(samples, min_variance, min_edge_density)
+    by_id = {o["id"]: o for o in graphics}
+    for cue_id, fix in list(heal.items()):
+        o = by_id[cue_id]
+        f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
+        clip = Path(o["clip"])
+        scan = min(max(3, round(fps)), max(1, (f1 - f0) // 2))
+        if fix.get("head_frames"):
+            first = next(
+                (
+                    k
+                    for k in range(min(3, scan), scan)
+                    if _content_present(_overlay_frame(clip, k, fps), min_variance, min_edge_density)
+                ),
+                None,
+            )
+            if first is None:
+                fix["drop"] = True
+            else:
+                fix["head_frames"] = first
+        if fix.get("tail_frames") and not fix.get("drop"):
+            last = next(
+                (
+                    k
+                    for k in range(min(3, scan), scan)
+                    if _content_present(_overlay_frame(clip, f1 - f0 - 1 - k, fps), min_variance, min_edge_density)
+                ),
+                None,
+            )
+            if last is None:
+                fix["drop"] = True
+            else:
+                fix["tail_frames"] = last
+        if fix.get("drop"):
+            heal[cue_id] = {"drop": True}
+    return ok, info, heal
+
+
 def overlay_family(r: QARun) -> None:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
@@ -693,6 +1264,11 @@ def overlay_family(r: QARun) -> None:
     g, info = overlay_gates(ovs, cues, W, H, float(r.Q.get("overlay_margin", 0.02)), list(r.ctx.profile.platforms.values()))
     r.gates.update(g)
     r.info.update(info)
+    ok, blank_info, heal = overlays_not_blank(r, ovs)
+    r.gates["overlays_not_blank"] = ok
+    r.info.setdefault("overlays", {})["not_blank"] = blank_info
+    if heal:
+        r.info["overlay_heal"] = heal
 
 
 # ------------------------------------------------------------------------------------------------ VMAF
@@ -831,6 +1407,8 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     sound_gates,
     sound_licence_gates,
     picture_detector_gates,
+    lip_sync_gate,
+    screen_master_gates,
     edit_gates,
     edges_gates,
     picture_layer_family,
@@ -1002,8 +1580,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
 def _needs(profile: object) -> list[str]:
     """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
     mezzanine it compares against, the overlays."""
-    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed = [
+        "out/master.mp4",
+        "out/master.json",
+        "work/edl.json",
+        "work/ingest.json",
+        "work/scan.json",
+        "work/captions.json",
+        "work/screen.json",
+    ]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json", "work/analysis.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav", "work/voice.wav"]
     return [*fixed, "work/graphics.json", "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
@@ -1020,7 +1606,7 @@ def _tone_facts(t: object) -> dict:
 
 
 EDGE_WORDS = {
-    "lead_ok": "it starts less than 0.1 s before the first word",
+    "lead_ok": "it starts less than qa.min_lead_s before the first word",
     "scene_ok": "it starts before the scene start (a title or black card)",
     "bus_ok": "the voice is already sounding at the very first or last instant",
     "black_ok": "the first frames are black",
@@ -1049,6 +1635,7 @@ def _facts(r: QARun) -> dict:
     lo = r.info.get("loudness") or {}
     h = r.info.get("harshness") if isinstance(r.info.get("harshness"), dict) else {}
     off = r.info.get("audio_offset_ms")
+    lip = r.info.get("lip_sync") if isinstance(r.info.get("lip_sync"), dict) else {}
     ing = r.ctx.w("ingest.json")
     return {
         **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
@@ -1057,6 +1644,9 @@ def _facts(r: QARun) -> dict:
         "delta_db": h.get("delta_db"),
         **_tone_facts(r.info.get("tone")),
         "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
+        "lip_sync_ms": lip.get("value_ms"),
+        "lip_sync_target_ms": lip.get("target_ms"),
+        "lip_sync_fix": lip.get("suggested_override"),
         "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
     }
 
@@ -1064,11 +1654,28 @@ def _facts(r: QARun) -> dict:
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
-    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav"]
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
+    fixed += [
+        "work/audio.json",
+        "work/transcribe.json",
+        "work/mezz.json",
+        "work/picture.json",
+        "work/analysis.json",
+        "work/sfx.json",
+        "work/voice.wav",
+        "work/ingest.json",
+    ]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
-    return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+    inputs = [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+    try:
+        from ..models import model_path  # noqa: PLC0415
+        from ..sync_probe import LANDMARKER_MODEL  # noqa: PLC0415
+
+        inputs.append(model_path(LANDMARKER_MODEL))
+    except (OSError, ValueError, RushesError):
+        pass
+    return inputs
 
 
 def shorts_need_mezzanine(ctx: Ctx) -> bool:
@@ -1098,6 +1705,7 @@ def cleanup_after_pass(ctx: Ctx) -> None:
         "render.keep_mezzanine",
         *("shorts.enabled", "shorts.count", "shorts.fit", "stages.skip"),
         "audio.chain",
+        "picture.layout",
     ],
     inputs=_inputs,
     outputs=["out/qa.json"],
@@ -1131,5 +1739,17 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
+        if not ctx.p("review.signoff", False):
+            heal: dict = {}
+            if "edges_clean" in failed:
+                frame = 1.0 / max(r.fps, 1.0)
+                heal["edges"] = {
+                    "min_lead_s": round(float(Q.get("min_lead_s", edgelib.MIN_START_LEAD)) + frame, 4),
+                    "min_tail_s": round(float(Q.get("min_tail_s", 0.3)) + frame, 4),
+                }
+            if "overlays_not_blank" in failed and r.info.get("overlay_heal"):
+                heal["overlays"] = r.info["overlay_heal"]
+            if heal:
+                ctx._shared["qa_heal"] = heal
         msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing made from a failing master can be published")
         raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

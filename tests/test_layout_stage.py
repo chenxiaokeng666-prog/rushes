@@ -90,6 +90,67 @@ def test_stage_is_registered_after_broll():
     assert "layout" in st.reads and st.outputs == ["work/layout.json"]
 
 
+def test_face_clip_reads_picture_offset_at_the_exact_output_frame(tmp_path):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import cam_sources
+    from rushes.timeline import Piece
+
+    fps = 30.0
+    p = Piece("main", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    source = cam_sources(
+        [(p, tmp_path / "cam.mkv", 0.5)],
+        95,
+        100,
+        fps,
+        tmp_path / "cam.mkv",
+        0.5,
+        SimpleNamespace(matrix="bt709", src_range="tv"),
+    )[0]
+    # output frame N reads round((src0 + audio offset + video delay) * fps) + N - piece f0
+    assert source["f0"] == round((p.src0 + 0.5) * fps) + 95 - p.f0 == 80
+
+
+def test_face_clip_sources_carry_delay_aware_padding_and_processed_baseline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import cam_sources
+    from rushes.timeline import TAIL_CLONE, Piece
+
+    fps = 30.0
+    p = Piece("cam", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    args = ([(p, tmp_path / "cam.mkv", 0.5)], 95, 100, fps, tmp_path / "cam.mkv", 0.5)
+    col = SimpleNamespace(matrix="bt709", src_range="tv")
+    raw = cam_sources(*args, col, tail_clone=8)[0]
+    assert raw["tail_clone"] == 8
+
+    processed = tmp_path / "skin.mkv"
+    monkeypatch.setattr("rushes.stages.skin.skinned_piece", lambda *_a: processed)
+    done = cam_sources(*args, col, tail_clone=8, ctx=SimpleNamespace(), prefer="skin")[0]
+    assert done["path"] == str(processed) and done["tail_clone"] == TAIL_CLONE
+
+
+def test_face_clip_renderer_uses_each_sources_tail_padding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import render_face
+
+    seen = {}
+
+    def ffmpeg(cmd):
+        script = Path(cmd[cmd.index("-filter_complex_script") + 1])
+        seen["graph"] = script.read_text()
+        Path(cmd[-1]).touch()
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("rushes.stages.layout.ff.ffmpeg", ffmpeg)
+    monkeypatch.setattr("rushes.stages.layout.count_frames", lambda _path: 3)
+    col = SimpleNamespace(tag=lambda: "colorspace=all=bt709", args=lambda: [])
+    sources = [{"path": "cam.mkv", "f0": 10, "frames": 3, "tail_clone": 8}]
+    render_face(sources, (0, 0, 16, 9), (16, 9), 30.0, col, tmp_path / "face.mkv")
+    assert "tpad=stop_mode=clone:stop=8" in seen["graph"]
+
+
 def test_profiles_off_in_base_and_on_in_screen_tutorial():
     from rushes.profiles import load
 
@@ -217,6 +278,28 @@ def _morph_across_intro_gap(ctx, gap_frames, a, z, direction):  # noqa: ANN001
         beat |= {"f0": 0, "transition_frames": [0, z - a]}
     lay = {"crop": [0, 0, 320, 180], "cam_size": [320, 180]}
     return _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"))
+
+
+@ffmpeg_only
+def test_camoverlay_morph_sources_carry_raw_tail_and_processed_baseline(ctx_factory, tmp_path, monkeypatch):
+    from rushes.stages.camoverlay import _morphs
+    from rushes.timeline import TAIL_CLONE, load_pieces
+
+    ctx, _ = _ctx(ctx_factory, tmp_path)
+    placed = load_pieces(ctx, "cam")
+    beat = {"id": "layout:tail", "f0": 0, "f1": 3, "transition_frames": [3, 0]}
+    lay = {"crop": [0, 0, 320, 180], "cam_size": [320, 180]}
+    runs = []
+    monkeypatch.setattr("rushes.picture.camoverlay.render_morph", lambda run, _dst: runs.append(run))
+    _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"), tail_clone=8)
+    assert runs[0]["sources"][0]["tail_clone"] == 8
+
+    processed = tmp_path / "skin.mkv"
+    monkeypatch.setattr("rushes.stages.skin.skinned_piece", lambda *_a: processed)
+    runs.clear()
+    _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"), tail_clone=8)
+    assert runs[0]["sources"][0]["path"] == str(processed)
+    assert runs[0]["sources"][0]["tail_clone"] == TAIL_CLONE
 
 
 @ffmpeg_only

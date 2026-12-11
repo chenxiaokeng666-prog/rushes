@@ -113,7 +113,8 @@ ramp can lag that long) through the last frame at or before `out1 - fade`. A tes
   margin); if no step clears it, it rewraps narrower onto one more row and steps again. If only the face cannot be
   cleared, the cue keeps clear of the card (a qa gate) with a warning. Only when nothing clears the card does it stay
   centred at the bottom, with a warning.
-- **thumbnails** pick face frames from the A-roll's own face track (the main rush), never from B-roll frames.
+- **thumbnails** never pick from B-roll frames. They use the analyzed camera presenter automatically for a
+  screen-main take and the main-rush presenter otherwise.
 - **shorts** cut from the master and may include B-roll spans.
 
 ## Review

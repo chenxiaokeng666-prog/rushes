@@ -41,6 +41,55 @@ BUS_HEAD_S = 0.15
 BUS_TAIL_S = 0.1
 
 
+def _eye_open(sample: dict) -> bool | None:
+    """The eye state recorded by an optional richer face engine.
+
+    ``analyze`` deliberately accepts a few common engine spellings so edge selection does not depend on one landmark
+    implementation.  A track without an eye signal is not guessed from the face box.
+    """
+    if "blink" in sample and sample["blink"] is not None:
+        return not bool(sample["blink"])
+    for key in ("eyes_open", "eye_open", "eye_openness"):
+        if sample.get(key) is not None:
+            value = sample[key]
+            return bool(value) if isinstance(value, bool) else float(value) >= 0.45
+    if sample.get("ear") is not None:
+        return float(sample["ear"]) >= 0.18
+    return None
+
+
+def _settled(sample: dict) -> bool:
+    """Whether a face sample is a deliberate-looking still frame rather than a moving transition."""
+    if sample.get("settled") is not None:
+        return bool(sample["settled"])
+    if sample.get("motion") is not None:
+        return float(sample["motion"]) <= 0.04
+    return True
+
+
+def clean_inpoint(
+    start: float, onset: float, min_lead_s: float, face_samples: list[dict] | None
+) -> tuple[float, str | None, bool]:
+    """Choose an eyes-open, settled first frame without crossing the minimum speech lead.
+
+    Returns ``(inpoint, reason, needs_fade)``.  No face in the window leaves the source edge alone; face samples with
+    no usable clean frame request a short fade from black so a blink or motion frame is not presented as a hard cut.
+    """
+    limit = onset - min_lead_s
+    rows = [
+        s for s in (face_samples or []) if s.get("box") is not None and start - 1e-6 <= float(s.get("t", -1e9)) <= limit + 1e-6
+    ]
+    if not rows:
+        return start, None, False
+    signalled = [s for s in rows if _eye_open(s) is not None]
+    clean = [s for s in signalled if _eye_open(s) and _settled(s)]
+    if clean:
+        chosen = min(clean, key=lambda s: float(s["t"]))
+        at = max(start, min(limit, float(chosen["t"])))
+        return at, "eyes-open settled face sample", False
+    return start, "no eyes-open settled face sample", True
+
+
 def floor_db(env: np.ndarray) -> float:
     """The voice's own quiet level: the 10th percentile of the envelope, or 25 dB under its median for a take that is
     voiced nearly throughout (the 10th percentile within 10 dB of a median over -45 dBFS), never below ``FLOOR_MIN``."""
@@ -410,6 +459,8 @@ def fit_edges(
     tail: float,
     post_roll: float,
     forbidden: list[tuple[float, float]],
+    min_lead_s: float = MIN_START_LEAD,
+    face_samples: list[dict] | None = None,
     hop: float = HOP,
 ) -> dict:
     """Give the first piece its lead-in beat and the last its tail beat (in place), measured from the envelope:
@@ -439,7 +490,9 @@ def fit_edges(
     lo = max([scene, 0.0] + [voice_end(env, b, floor, hi=w0["t0"], hop=hop) + 0.03 for _a, b in forbidden if b <= w0["t0"]])
     lo = min(lo, w0["t0"])
     onset = onset_back(env, w0["t0"], floor, lo=lo, hop=hop)
-    p0["src0"] = max(lo, min(p0["src0"], onset - lead_in))
+    p0["src0"] = max(lo, min(p0["src0"], onset - max(lead_in, min_lead_s)))
+    clean_start, clean_reason, needs_fade = clean_inpoint(p0["src0"], onset, min_lead_s, face_samples)
+    p0["src0"] = clean_start
     wl = kw[-1]
     ve = voice_end(env, wl["t1"], floor, hi=duration, hop=hop)
     nx = next((w for w in words[wl["i"] + 1 :] if sent_of.get(w["i"]) not in kept), None)
@@ -465,6 +518,9 @@ def fit_edges(
         "voice_end": round(ve, 4),
         "last_word_t1": wl["t1"],
         "unaccounted_s": unaccounted,
+        "inpoint_clean": not needs_fade,
+        "inpoint_reason": clean_reason,
+        "needs_fade_in": needs_fade,
         # a sentence end: terminal punctuation, a pause before the next word, or (no next word) quiet to the source's end
         "sentence_end": bool(
             SENTENCE_END.search(text.rstrip())
@@ -512,10 +568,11 @@ def edges_gate(
     hold_ok: bool | None = None,
     tail_pad_s: float = 0.0,
     tail_hold_ok: bool | None = None,
+    min_lead_s: float = MIN_START_LEAD,
     hop: float = HOP,
 ) -> tuple[bool, dict]:
     """The qa gate ``edges_clean`` on the finished edit; ``env`` is the source voice's envelope, ``bus_env`` the finished
-    voice's (``work/voice_bus.wav``). Start: the first piece starts at least ``MIN_START_LEAD`` before the voice onset, at or
+    voice's (``work/voice_bus.wav``). Start: the first piece starts at least ``min_lead_s`` before the voice onset, at or
     after the scene start, the first 0.15 s of the voice are quiet, no black frames in the first 0.2 s. End: the last kept
     word is a sentence end at least ``MIN_SOURCE_END`` before the source end, the level drops under floor + 6 dB within the
     tail, the master runs at least ``min_tail_s`` past the word, the last 0.1 s of the voice are quiet. A fragment the user
@@ -538,7 +595,7 @@ def edges_gate(
         lead = float("inf") if onset is None else onset - src0
     start = {
         "lead_s": None if lead == float("inf") else round(lead + lead_pad_s, 3),
-        "lead_ok": lead + lead_pad_s >= MIN_START_LEAD - 1e-6,
+        "lead_ok": lead + lead_pad_s >= min_lead_s - 1e-6,
         "scene_ok": src0 >= float(e.get("scene_start", 0.0)) - 1e-3,
     }
     if bus_env is not None and len(bus_env):

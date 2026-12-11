@@ -22,7 +22,7 @@ For a review pack an agent can read (a filmstrip and waveform at each cut, the g
 
 ## Status
 
-**Full** for the gates below. VMAF runs only with an ffmpeg built with libvmaf. On the roadmap: a lip-sync check (audio onsets against mouth motion).
+**Full** for the gates below. VMAF runs only with an ffmpeg built with libvmaf. Lip sync is checked when the face-landmarker model and a full-frame presenter appearance of at least six seconds are available; otherwise the report records why it was not checked.
 
 ## Why this tool
 
@@ -33,10 +33,13 @@ Every gate is a measurement against a number, so the same master always gets the
 | `resolution` | Master size equals `render.width` x `render.height`. |
 | `frame_count` | The master has exactly the EDL's frames (sum of `f1 - f0`, which is `round(runtime x fps)`); skipped when an intro or outro is joined. |
 | `av_sync` | Video and audio durations differ by no more than `qa.av_sync_ms`. |
+| `lip_sync` | On full-frame presenter appearances from `layout.json`, the median `jawOpen`/voice lag stays within 67 ms of the documented -133 ms natural mouth lead. A confident failure logs the suggested `rushes.<role>.video_delay_ms` override; QA never re-renders automatically. |
 | `loudness` | Integrated loudness within `qa.loudness_tolerance` LU of `audio.target_lufs`. |
 | `true_peak` | True peak at or below `qa.max_true_peak`. |
 | `no_clipping` | No clipped samples. |
 | `no_black` | No black run of `qa.max_black` seconds or more, except in the last 3 seconds. |
+| `no_blank_frames` | No flat or near-uniform master frame; the report calls out hits within 0.5 s of a sting boundary. |
+| `soft_insert_edges` | Every configured intro/outro edge is a measured gradual transition unless `render.bumper_transition_s = 0` explicitly requests hard cuts. |
 | `no_freeze` | No frozen picture for `qa.max_freeze` seconds (only when above 0). |
 | `pauses` | No gap between words longer than `qa.max_pause`. |
 | `edges_clean` | The video neither starts in the first word nor ends on the last (words-engine edits). Start: the first piece begins at least 0.1 s before the voice's onset on the source envelope, at or after the scene start, the first 0.15 s of the finished voice (`work/voice_bus.wav`) are quiet, and the first 0.2 s have no black run of 0.1 s. End: the last kept word is a sentence end and ends at least 0.15 s before the source's end, the level falls under the floor + 6 dB inside the tail, the master runs at least `qa.min_tail_s` (0.3) past the word, and the last 0.1 s of the finished voice are quiet. Also: voice already sounding at the recording's first frame is only a notice and a review warning (`info.edges.start.unconfirmed_open`), never a failure: `keep` says the first word is whole, no voice follows the edit that the transcript and the removed speech do not account for (`complete_ok`), and the held lead-in frames the render joined (`master.json` `intro_frames`) are the ones the cut planned (`hold_ok`). A cut-off sentence kept on purpose (`edits.json` `keep`) is listed in `info.edges.override`, not failed. Details in `qa.json` `info.edges`. |
@@ -45,6 +48,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `scan_clean` | `scan` left nothing to review. |
 | `captions` | Caption lint notes stay at or below max(2, one per 20 cues). |
 | `caption_timing` | Every cue in `captions.json` lasts `captions.min_duration`..`max_duration` (shorter only when the captions stage flagged it `short`, and never under 0.25 s except the one cue of an edit shorter than that), starts at least `captions.min_gap_frames` frames after the previous one, at most `captions.max_late` after its first word and before the edit's runtime, and reads at most `captions.max_cps` unless flagged `fast` (the speech outruns the limit). Flagged cues are listed under `info.caption_fast`, `caption_late` and `caption_short`; `info.caption_fast_share` is the share of fast cues and `caption_fast_count` their number (informational); fast cues also get a plain-language warning in `notices`, never a failure. `info.caption_rows` lists cues wrapped past `captions.lines` + 1 rows (`t0`, row count), with a `caption_rows` notice. |
+| `captions_render` | Every emphasis cue's hold frame meets `qa.caption_min_contrast`; when RapidOCR or pytesseract is installed, OCR of the recorded card region must equal the normalized intended text. OCR alone is skipped with an info reason when the extra is absent. |
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
 | `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
 | `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
@@ -69,7 +73,7 @@ Alternatives:
 |---|---|---|
 | ffmpeg-quality-metrics and VMAF | MIT; BSD-2-Clause-Patent | qa calls ffmpeg's libvmaf filter directly when present. Debian's ffmpeg has no libvmaf filter, so a different build is needed. |
 | pyloudnorm | MIT | Loudness measurement alternative. |
-| A custom lip-sync model | varies | Roadmap; research-grade models have unclear weight licences. |
+| MediaPipe face landmarker | Apache-2.0 | `rushes models fetch face-landmarker`; supplies the deterministic `jawOpen` signal. Missing weights skip the gate. |
 
 ## Profile keys it reads
 
@@ -83,6 +87,7 @@ Alternatives:
 | `qa.max_freeze` | `0.0` | Longest allowed frozen run, seconds; 0 does not check. |
 | `qa.av_sync_ms` | `100.0` | Maximum audio and video duration difference. |
 | `qa.max_pause` | `1.2` | Longest pause left between words in the master. |
+| `qa.caption_min_contrast` | `4.5` | Minimum measured emphasis-card text/plate contrast. |
 | `qa.contact_sheet` | `true` | Write `out/contact.jpg`. |
 | `qa.warn_only` | `["pause_floor"]` | Gate names that warn instead of failing. |
 | `qa.matte_stability` | `0.010` | matte_stability limit. |
@@ -94,7 +99,7 @@ Alternatives:
 
 ## Inputs and outputs
 
-- Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`, and
+- Input: `out/master.mp4`, `work/edl.json`, `work/ingest.json`, `work/layout.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`, and
   `work/voice_bus.wav` for the informational voice measurements and tone gates.
 - `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, informational voice LRA and per-30-second speech p90 spread, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`); `info.audio_offset_ms.bumpers` then says the intro and outro audio themselves are not checked, and a master joined by a render that did not record `intro_frames` is not measured and gets a notice (`audio_offset: not checked (...)`).
 - `out/qa.json` `engines`: one row per stage that ran and engine or external program it used: `stage`, `engine`, `family`, `backend` (for example `cpu`, `remote:cuda`, `encoder libx264`), `version`, `licence`, `isolation` (`inproc`, `subprocess`, `program`). Port engines (matte, face, depth, graphics) come from what `ctx.engines` recorded; external programs and ASR/cut engines get their licence from the component registry. Disabled stages list nothing.

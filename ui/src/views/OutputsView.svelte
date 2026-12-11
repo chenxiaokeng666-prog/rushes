@@ -1,4 +1,6 @@
 <script lang="ts">
+  import * as Tabs from '$lib/components/ui/tabs';
+  import { Button } from '$lib/components/ui/button';
   // Everything the run made, in one place (#29): the master, the draft and the Shorts in one player; every
   // thumbnail; title, description and tags; captions; the contact sheet and QA; the EDL; the rest. Each file
   // can be opened, downloaded or its link copied. A run still going shows what exists so far and keeps looking.
@@ -122,9 +124,9 @@
 {#snippet actions(f: OutputFile, compact = false)}
   {#if f.kind === 'video' || f.kind === 'image' || out?.text}
     <div class="acts" class:compact>
-      <a class="btn" href={fileUrl(app.client, take, profile, f.path, true)} download={name(f.path)} aria-label="Download {name(f.path)}"><Icon name="down" size={14} />{compact ? '' : 'Download'}</a>
-      <a class="btn ghost" href={fileUrl(app.client, take, profile, f.path)} target="_blank" rel="noopener" aria-label="Open {name(f.path)}"><Icon name="eye" size={14} />{compact ? '' : 'Open'}</a>
-      <button class="btn ghost" onclick={() => copy(shareLink(fileUrl(app.client, take, profile, f.path)), `the link to ${name(f.path)}`)} aria-label="Copy the link to {name(f.path)}"><Icon name="copy" size={14} />{compact ? '' : 'Copy link'}</button>
+      <Button variant="outline" href={fileUrl(app.client, take, profile, f.path, true)} download={name(f.path)} aria-label="Download {name(f.path)}"><Icon name="down" size={14} />{compact ? '' : 'Download'}</Button>
+      <Button variant="ghost" href={fileUrl(app.client, take, profile, f.path)} target="_blank" rel="noopener" aria-label="Open {name(f.path)}"><Icon name="eye" size={14} />{compact ? '' : 'Open'}</Button>
+      <Button variant="ghost" onclick={() => copy(shareLink(fileUrl(app.client, take, profile, f.path)), `the link to ${name(f.path)}`)} aria-label="Copy the link to {name(f.path)}"><Icon name="copy" size={14} />{compact ? '' : 'Copy link'}</Button>
     </div>
   {/if}
 {/snippet}
@@ -139,7 +141,7 @@
 {#if failed && !out}
   <div class="panel fill">
     <EmptyState icon="warn" title="Could not list what this run made">
-      <button class="btn" onclick={load}>Try again</button>
+      <Button variant="outline" onclick={load}>Try again</Button>
     </EmptyState>
   </div>
 {:else if out && !out.files.length && !live}
@@ -156,11 +158,13 @@
         {#if live}<span class="live"><i></i>Still running: showing what exists so far</span>{/if}
         <div class="sp"></div>
         {#if players.length > 1}
-          <div class="seg" role="tablist" aria-label="Video">
-            {#each players as p (p.id)}
-              <button role="tab" aria-selected={playing?.id === p.id} class:on={playing?.id === p.id} onclick={() => (pick = p.id)}>{p.label}</button>
-            {/each}
-          </div>
+          <Tabs.Root value={playing?.id ?? ''} onValueChange={(v) => (pick = v)}>
+            <Tabs.List aria-label="Video" class="h-9 flex-wrap">
+              {#each players as p (p.id)}
+                <Tabs.Trigger value={p.id} class="px-3">{p.label}</Tabs.Trigger>
+              {/each}
+            </Tabs.List>
+          </Tabs.Root>
         {/if}
       </header>
       <div class="player">
@@ -207,9 +211,9 @@
           {#if body}<p class="desc">{body}</p>{/if}
           {#if meta?.tags?.length}<p class="tags">{#each meta.tags as t (t)}<span class="chip">{t}</span>{/each}</p>{/if}
           <div class="acts">
-            <button class="btn" onclick={() => copy(title, 'the title')}><Icon name="copy" size={14} />Copy title</button>
-            <button class="btn" onclick={() => copy(body, 'the description')}><Icon name="copy" size={14} />Copy description</button>
-            {#if meta?.tags?.length}<button class="btn" onclick={() => copy(meta.tags.join(', '), 'the tags')}><Icon name="copy" size={14} />Copy tags</button>{/if}
+            <Button variant="outline" onclick={() => copy(title, 'the title')}><Icon name="copy" size={14} />Copy title</Button>
+            <Button variant="outline" onclick={() => copy(body, 'the description')}><Icon name="copy" size={14} />Copy description</Button>
+            {#if meta?.tags?.length}<Button variant="outline" onclick={() => copy(meta.tags.join(', '), 'the tags')}><Icon name="copy" size={14} />Copy tags</Button>{/if}
           </div>
           <ul class="rows">{#each g.words ?? [] as f (f.path)}{@render row(f)}{/each}</ul>
         {:else if g.words?.length}
@@ -225,7 +229,7 @@
           <ul class="rows">
             {#each g.shorts as f, i (f.path)}
               <li class="row">
-                <button class="btn ghost play" onclick={() => (pick = f.path)} aria-label="Play short {i + 1}"><Icon name="play" size={14} />Short {i + 1}</button>
+                <Button variant="ghost" class="play" onclick={() => (pick = f.path)} aria-label="Play short {i + 1}"><Icon name="play" size={14} />Short {i + 1}</Button>
                 <small class="muted">{bytes(f.size)}</small>
                 {@render actions(f, true)}
               </li>
@@ -258,7 +262,7 @@
           <p class="muted">This version of <span class="mono">rushes serve</span> sends images and videos only. A finished run also writes these; open the folder to get them.</p>
           <ul class="names">{#each missingText as p (p)}<li class="mono">{name(p)}</li>{/each}</ul>
           {#if qa}<p class="qa" class:bad={!qa.ok}>QA: {qa.passed} of {qa.total} gates passed</p>{/if}
-          <button class="btn" onclick={openFolder}><Icon name="folder" size={14} />Open the output folder</button>
+          <Button variant="outline" onclick={openFolder}><Icon name="folder" size={14} />Open the output folder</Button>
         </section>
       {/if}
     </div>
@@ -274,19 +278,16 @@
   .main { grid-column: 1; grid-row: 1; min-height: 0; }
   .thumbs { grid-column: 1; grid-row: 2; }
   .side { grid-column: 2; grid-row: 1 / span 2; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 2px; }
-  .player { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; background: #05060c; border-radius: var(--r-md); overflow: hidden; }
+  .player { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; background: #000000; border-radius: var(--r-md); overflow: hidden; }
   .player video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .live { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-sm); color: var(--c-muted); }
   .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--c-ok); animation: pulse 1.2s ease-in-out infinite; }
-  .seg { display: flex; padding: 3px; gap: 2px; background: var(--c-raised); border-radius: var(--r-md); flex-wrap: wrap; }
-  .seg button { min-height: 38px; padding: 0 14px; border: none; border-radius: 7px; background: transparent; color: var(--c-muted); cursor: pointer; font-weight: 500; }
-  .seg button.on { background: var(--c-surface); color: var(--c-text); box-shadow: var(--e-1); }
   .acts { display: flex; gap: 8px; flex-wrap: wrap; }
-  .acts :global(.btn) { min-height: 44px; text-decoration: none; }
-  .acts.compact :global(.btn) { width: 44px; padding: 0; }
+  .acts :global([data-slot='button']) { min-height: 44px; text-decoration: none; }
+  .acts.compact :global([data-slot='button']) { width: 44px; padding: 0; }
   .strip { list-style: none; margin: 0; padding: 0 0 4px; display: flex; gap: 12px; overflow-x: auto; }
   .th { flex: none; width: 260px; display: grid; gap: 6px; }
-  .th img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--r-md); background: #05060c; }
+  .th img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--r-md); background: #000000; }
   .cap { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-sm); }
   .cap small { color: var(--c-muted); font-size: var(--fs-xs); }
   .cap small.bad { color: var(--c-warn); }
@@ -298,7 +299,7 @@
   .fn { display: grid; flex: 1; min-width: 0; }
   .fn b { font-weight: 500; font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fn small { color: var(--c-faint); font-size: var(--fs-xs); }
-  .play { min-height: 44px; flex: 1; justify-content: flex-start; }
+  :global(.play) { min-height: 44px; flex: 1; justify-content: flex-start; }
   .names li { font-size: var(--fs-sm); color: var(--c-muted); }
   .cues { margin: 0; display: grid; gap: 4px; font-size: var(--fs-sm); }
   .cues span { padding: 6px 10px; background: var(--c-raised); border-radius: var(--r-md); }
@@ -307,8 +308,6 @@
   .qa.bad { color: var(--c-warn); }
   .muted { color: var(--c-muted); font-size: var(--fs-sm); margin: 0; }
   @media (pointer: coarse) {
-    .seg { gap: 8px; }
-    .seg button { min-height: 44px; min-width: 44px; }
     .rows { gap: 8px; }
   }
   @media (max-width: 1099px) {

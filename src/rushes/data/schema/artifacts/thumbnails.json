@@ -25,7 +25,22 @@
               "number",
               "null"
             ],
-            "description": "Rush time of the real frame; null for a text layout on a plain surface (no usable frame)."
+            "description": "Rush time of the real presenter frame; null for a text layout on a plain surface (no usable frame)."
+          },
+          "context_t": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Main-rush time of the background context frame; null when no usable frame exists."
+          },
+          "subject_role": {
+            "enum": [
+              "main",
+              "cam",
+              null
+            ],
+            "description": "Rush role that supplied the presenter cut-out; null for a text layout."
           },
           "pass": {
             "type": "boolean"
@@ -47,10 +62,36 @@
           "score": {
             "type": "number"
           },
+          "text": {
+            "type": "string"
+          },
+          "text_source": {
+            "type": "string",
+            "description": "configured, local/hosted model tier, transcript-grounded statistic, or deterministic rules."
+          },
           "ocr_320": {
             "type": "number",
             "minimum": 0,
             "maximum": 1
+          },
+          "ocr_168": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "concept": {
+            "enum": [
+              "screen-grid",
+              "screen-callout",
+              "reaction-stat"
+            ]
+          },
+          "gates": {
+            "type": "object",
+            "description": "Per-candidate hard gates, including face, depth layering, chrome, unique copy, dual-size OCR, contrast and pattern distance.",
+            "additionalProperties": {
+              "type": "boolean"
+            }
           },
           "contrast_min": {
             "type": [
@@ -63,6 +104,32 @@
               "number",
               "null"
             ]
+          },
+          "head_margin": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Full-head side/top margins and chin distance from the lower edge, including the hard pass gate."
+          },
+          "frame_scores": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Auditable picker components: eye-contact method/score, MAR, jaw, smile, brow/furrow, closed-mouth fallback, pause, sharpness, exposure and motion clarity."
+          },
+          "attempts": {
+            "type": "array",
+            "description": "Bounded hands-off frame/context/copy/grade searches for this slot, with gates and failures for each try."
+          },
+          "warning": {
+            "type": "string",
+            "description": "Present only when every hands-off attempt failed and the best-scoring fallback was shipped."
+          },
+          "layout_signature": {
+            "type": "object",
+            "description": "Normalised face and text boxes used with the perceptual hash by the distinct-pattern gate."
           },
           "corner_clear": {
             "type": "boolean"

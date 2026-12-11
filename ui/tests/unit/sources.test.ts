@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { guessRole, resolution, takeSources } from '../../src/lib/sources';
+import { guessRole, pictureDelay, resolution, takeSources } from '../../src/lib/sources';
 
 describe('take sources', () => {
   it('guesses OBS-style roles from file names', () => {
@@ -18,5 +18,10 @@ describe('take sources', () => {
     expect(resolution({ file: 'c', role: 'cam', width: 3840, height: 2160 })).toBe('4K');
     expect(resolution({ file: 'c', role: 'cam', width: 1080, height: 1920 })).toBe('1080p');
     expect(resolution({ file: 'c', role: 'cam' })).toBe('');
+  });
+  it('labels a picture-only delay with its source', () => {
+    expect(pictureDelay({ file: 'cam.mkv', role: 'cam', video_delay_ms: 300, video_delay_source: 'measured' }))
+      .toBe('picture +300 ms (measured)');
+    expect(pictureDelay({ file: 'cam.mkv', role: 'cam', video_delay_ms: 0, video_delay_source: 'none' })).toBe('');
   });
 });

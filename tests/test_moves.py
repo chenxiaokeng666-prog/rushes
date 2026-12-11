@@ -107,7 +107,7 @@ def test_properties_on_random_edits(d, style, head):
         assert lo - 1e-9 <= m["scale1"] <= hi + 1e-9 and m["scale1"] <= max(1.0, cap) + 1e-9  # style bounds, cap
         assert m["scale1"] >= m["scale0"]  # eased scale is monotonic per move (pushes go in)
     # the per-minute cap on push-ins and Ken Burns: every 60 s window
-    starts = sorted(m["out0"] for m in plan.moves if m["kind"] != "punch-in")
+    starts = sorted(m["out0"] for m in plan.moves if m["kind"] not in ("punch-in", "cut-cover"))
     for a in starts:
         assert sum(a <= b < a + 60 for b in starts) <= S.max_per_min
     # no two consecutive punch-ins at one scale
@@ -180,7 +180,8 @@ def test_screen_pieces_get_ken_burns_with_text_cap():
     plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(text_cap=1.02), chapters=[])
     kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
     assert kb and all(m["scale1"] <= 1.02 + 1e-9 for m in kb)
-    assert all(c["exempt"] == "no face" for c in plan.cuts)
+    assert all(c["exempt"] is None and c["screen"] and c["coverage"] in {"screen-zoom", "crossfade"} for c in plan.cuts)
+    assert M.gates(plan.doc())[0]["moves_jump_cuts"]
 
 
 def test_4k_to_1080_reports_no_upscale():
@@ -338,12 +339,14 @@ def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min
         if m["kind"] == "ken-burns":
             assert not has_face[m["piece"]] and m["scale1"] <= S.kb + 1e-9
             assert m["scale1"] <= (text_cap if text_cap else max(1.0, head)) + 1e-9  # no OCR evidence: lossless only
+        elif m["kind"] == "cut-cover" and m.get("cover") == "screen-zoom":
+            assert not has_face[m["piece"]]
         else:
             assert has_face[m["piece"]]
             for f in range(m["f0"], m["f1"], 7):  # the face stays inside the crop, edges included
                 zx, zy, zw, zh = zoom_box(box, *transform_at(segs, f))
                 assert zx >= -1e-5 and zy >= -1e-5 and zx + zw <= 1 + 1e-5 and zy + zh <= 1 + 1e-5, (f, m)  # 6-decimal centres
-    starts = sorted(m["out0"] for m in plan.moves if m["kind"] != "punch-in")
+    starts = sorted(m["out0"] for m in plan.moves if m["kind"] not in ("punch-in", "cut-cover"))
     for a in starts:
         assert sum(a <= b < a + 60 for b in starts) <= cap_n
     gates, _ = M.gates(plan.doc())

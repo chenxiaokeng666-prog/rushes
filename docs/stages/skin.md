@@ -1,6 +1,6 @@
 # skin
 
-**Layer:** picture (after matte, before captions). Off by default (`[skin] enabled = false`).
+**Layer:** picture (after matte, before captions). Off in `base`; on in `talking-head` and `screen-tutorial`.
 
 ## What it does
 
@@ -8,8 +8,8 @@ A very faint complexion evening on the face of the person on camera: blotches an
 lines, eyes, brows and lips stay as they are. It is never generative (ADR 0010): models only place the mask; every
 changed pixel comes from classical filters on the frame itself, blended at a low strength.
 
-Per kept piece of the take's main rush (the picture the render builds the master from), at the **output rate** on the
-grid render cuts on (as [matte](matte.md)):
+Per kept piece of the presenter rush selected by `skin.rushes`, at the **output rate** on the grid render cuts on (as
+[matte](matte.md)). `auto` uses the separate `cam` role when one exists, otherwise the `main` talking-head role:
 
 1. **Decode** to RGB with the source's matrix and range and ffmpeg's accurate conversion flags (`accurate_rnd`,
    `full_chroma_int`, `full_chroma_inp`). swscale's default rounding darkens a round trip by about 1.3 levels; with these
@@ -23,7 +23,8 @@ grid render cuts on (as [matte](matte.md)):
    minus anything with strong fine texture (the hair guard: stubble, brow hair, the hairline), with a threshold set
    relative to the face's own median texture so a noisy or sharp camera keeps its skin covered; feathered (1.2 %) and
    blended 50/50 with the previous frame's mask; values under 1/512 are 0 after the blend too. `skin.protect_beard` also keeps the jaw, chin and moustache region out
-   of tone evening (a generic full-beard prior).
+   of tone evening (a generic full-beard prior). When that rush has a subject matte, the face mask is multiplied by
+   it, so even the feathered face region cannot leave the tracked presenter.
 4. **Frequency separation**: `low = Gaussian(I, 0.45 % of the face width, at least 1.5 px)`. `I - low` (pores,
    stubble, lashes) is never modified.
 5. **Tone**: a self-guided filter on `low` (radius 2.2 % of the face width, eps 0.016^2) evens blotches and bumps and
@@ -48,22 +49,22 @@ face track has no face at any sample (a screen-only piece, the camera pointed aw
 finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged. When no piece at all was
 retouched, qa lists a notice (`skin: enabled but no piece was retouched (<reasons>)`) in `qa.json` `notices`.
 
-When skin is the last enabled pixel-changing stage (bokeh off) it writes the **mezzanine** through
+For a single-camera talking head, when skin is the last enabled pixel-changing stage (bokeh off, or on without a matte), it writes the **mezzanine** through
 `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest` (`work/mezz.json`); with bokeh on, bokeh reads
 `work/skin/<piece>.mkv` and writes the mezzanine. Retouched pieces are cached per source range, keyed on the rush hash,
 the range, the algorithm version, the strength, redness and beard keys, the models and the output format, so after an
 edit only changed pieces are retouched again.
 
-**Screen plus camera takes.** Skin works on the main rush only. When the main rush is a screen recording and the
-person is on a separate camera rush (`screen-tutorial`, the camera shown by [camoverlay](camoverlay.md) or the pip
-layout), skin does not touch the camera picture: the screen pieces have no face and pass through, and the overlay
-shows the camera as recorded.
+**Screen plus camera takes.** Skin writes camera pieces below `work/skin/cam/`. The full-frame `face` clips made by
+[layout](layout.md), the rounded/circle/cut-out card made by [camoverlay](camoverlay.md), and its morph transitions all
+read those pieces. The main screen remains unchanged. Bokeh may replace the camera source for full-frame face bodies,
+but the card continues to use skin's piece, so a cut-out never grows a synthetic blurred background.
 
 ## Tools
 
 | Tool | Licence | Role |
 |---|---|---|
-| MediaPipe face landmarker (`rushes models fetch mediapipe-face-landmarker`) | Apache-2.0 | Required: places the mask. Needs the `face` extra (`pip install 'rushes[face]'`). |
+| MediaPipe face landmarker (`rushes models fetch mediapipe-face-landmarker`) | Apache-2.0 | Required: places the mask. Needs the `face` extra (`pip install 'rushes[face]'`). Not downloaded: every piece passes through with the fix (fetched first when `models.auto_fetch_core` is on). |
 | MediaPipe selfie multiclass (`rushes models fetch mediapipe-selfie-multiclass`) | Apache-2.0 | Optional: face-skin and hair classes sharpen the mask; without it the oval and the hair guard bound it (`skin.json` says so). |
 | NumPy, SciPy, Pillow | BSD, BSD, HPND | The filters. No OpenCV. |
 
@@ -74,6 +75,7 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 | Key | Default | Meaning |
 |---|---|---|
 | `skin.enabled` | `false` | Run the stage. |
+| `skin.rushes` | `"auto"` | Presenter role: the separate `cam` rush when present, otherwise `main`; `main` or `cam` pins it. |
 | `skin.strength` | `0.5` | Blend of the retouch: 0 untouched, 0.5 faint, at most 0.8 (see Gates). |
 | `skin.redness` | `0.7` | Share of a red spot's excess a* removed at full strength. |
 | `skin.protect_beard` | `false` | Keep the jaw, chin and moustache region out of tone evening. |
@@ -84,7 +86,7 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 ## Writes
 
 - `work/skin/<piece>.mkv`: exactly the piece's frames at the output rate, the rush's size, pixel format family and colour
-  tags.
+  tags (`work/skin/cam/<piece>.mkv` for a separate presenter camera).
 - `work/skin.json` (`rushes.skin/1`): per piece the frames, rush range, frames with a face and four measurements in
   full-scale units (1/255 = one 8-bit level): `change_mean` (mean absolute change over skin, mask >= 0.5), `texture`
   (Laplacian variance of the luma in skin, retouched over source), `shimmer` (mean frame-to-frame change of the
@@ -104,6 +106,9 @@ DESIGN 10.7 states the change limit at the default strength; the change grows li
 `skin.strength` is capped at 0.8 because of the shimmer limit. On the NASA GISS interview (30 frames of speech with
 head motion, face about 200 px wide), compensated shimmer is 0.138/255 at 0.5, 0.221/255 at 0.8, 0.249/255 at 0.9
 (no margin) and 0.276/255 at 1.0. The fixed-position numbers are 0.198, 0.317, 0.357 and 0.396.
+
+The `talking-head` and `screen-tutorial` built-ins use the subtler `0.35` strength and turn
+`skin.protect_beard = true` on. `base` remains disabled and retains the neutral `0.5` value for derived profiles.
 
 ## Speed
 

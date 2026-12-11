@@ -11,7 +11,7 @@ Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by 
 | [retakes](retakes.md) | Retake / false-start detector |
 | [plan](plan.md) | Local LLM via llama.cpp server, video-use packed transcript + hard rules |
 | [screen](screen.md) | Screen-Studio-Effects, OpenScreen, Cap, Input event logger |
-| [picture](picture.md) | SAM 3, MatAnyone 2, BiRefNet, Video Depth Anything, MediaPipe, colour-science + ffmpeg lut3d, Skin retouch, Gyroflow |
+| [picture](picture.md) | SAM 3, MatAnyone 2, BiRefNet, Video Depth Anything, MediaPipe, ONNX Converter Common, colour-science + ffmpeg lut3d, Skin retouch, Gyroflow |
 | [audio](audio.md) | DeepFilterNet3, ffmpeg voice chain, LSP Plugins, pedalboard, ffmpeg-normalize, pyloudnorm, silero-vad, python-audio-separator |
 | [music](music.md) | YouTube Audio Library, ACE-Step 1.5 |
 | [sfx](sfx.md) | Kenney audio packs |

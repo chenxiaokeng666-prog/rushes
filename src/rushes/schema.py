@@ -161,6 +161,23 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"enum": ["xcorr", "none"]},
         ),
     },
+    "rushes": {
+        role: (
+            D,
+            f"Per-{role}-rush picture timing. Audio sync stays in ingest.offsets and is never changed here.",
+            {
+                "additionalProperties": False,
+                "properties": {
+                    "video_delay_ms": {
+                        "type": [F, S],
+                        "pattern": "^auto$",
+                        "description": "Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move.",
+                    }
+                },
+            },
+        )
+        for role in ("main", "cam")
+    },
     "analyze": {
         "workers": (
             I,
@@ -237,11 +254,21 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "chapters": {
-        "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
+        "strip": (B, "Show a short chapter label at each chapter start.", {}),
+        "strip_duration": (
+            F,
+            "Seconds each chapter label remains visible from its chapter start.",
+            {"minimum": 0.25, "maximum": 30},
+        ),
         "strip_corner": (
             S,
-            "Corner for the chapter strip.",
+            "Corner for the chapter strip on camera-first layouts.",
             {"enum": ["top-left", "top-right", "bottom-left", "bottom-right"]},
+        ),
+        "strip_screen_corner": (
+            S,
+            "Preferred corner on screen layouts; bottom corners avoid browser and application chrome.",
+            {"enum": ["bottom-left", "bottom-right"]},
         ),
         "strip_style": (
             S,
@@ -616,9 +643,18 @@ SPEC: dict[str, dict[str, tuple]] = {
     "matte": {
         "enabled": (
             B,
-            "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, "
-            "bokeh and cut-out camera overlays; heavy (see matte.engine).",
+            "Make soft subject alpha only for the output ranges consumed by bokeh or cut-out camera overlays "
+            "(work/matte/<range>.mkv); heavy (see matte.engine).",
             {},
+        ),
+        "stride": (
+            [S, I],
+            "Matte inference spacing: 1 = every frame; 2 or 3 = infer keyframes and reconstruct intervening low-resolution "
+            "alpha with OpenCV DIS optical flow before the existing temporal filter. A reconstructed frame whose two "
+            "warped neighbours disagree above 0.12 at the 95th percentile is inferred exactly. auto uses 1 when analyze "
+            "activity is at least 0.08 or normalized face-track speed is at least 0.08/s; 3 when available measures are "
+            "at most 0.012 and 0.015/s respectively; otherwise 2.",
+            {"enum": ["auto", 1, 2, 3]},
         ),
         "refine": (
             S,
@@ -637,6 +673,13 @@ SPEC: dict[str, dict[str, tuple]] = {
             "pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and "
             "rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask).",
             {},
+        ),
+        "rushes": (
+            S,
+            "Which ingest role carries the presenter face: auto = the separate cam rush when present, otherwise the "
+            "main talking-head rush; main or cam pins that role. Layout and camera overlays consume the matching "
+            "retouched pieces.",
+            {"enum": ["auto", "main", "cam"]},
         ),
         "strength": (
             F,
@@ -661,9 +704,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         "enabled": (
             B,
             "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
-            "decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile "
-            "error); writes the mezzanine (over "
-            "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
+            "decontamination; the subject's pixels are never changed). Uses full-frame presenter spans only when a "
+            "take has a separate camera; camera overlays keep their recorded background. Needs matte.enabled; without "
+            "a matte it reports needs matte and skips without failing. Depth comes from depth.engine (flat by default).",
             {},
         ),
         "strength": (
@@ -938,6 +981,26 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"items": {"type": S}},
         ),
     },
+    "screen": {
+        "reframe": (
+            S,
+            "Screen layouts: auto removes stable browser/OS chrome and follows readable cursor, changed-region, OCR "
+            "and transcript salience with held framings and eased pans; off leaves screen framing unchanged.",
+            {"enum": ["auto", "off"]},
+        ),
+        "max_zoom": (
+            F,
+            "Largest absolute screen zoom. Auto also clamps this for source resolution; 2.5 is intended for 4K "
+            "screen captures, which tolerate more upscale than camera footage.",
+            {"minimum": 1, "maximum": 4},
+        ),
+        "crop_chrome": (
+            B,
+            "Crop stable browser tab/address/bookmark bars, window title bars and OS taskbars before choosing the "
+            "salient screen region. The crop keeps the source/output aspect inside the detected content rectangle.",
+            {},
+        ),
+    },
     "moves": {
         "style": (
             S,
@@ -946,6 +1009,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "(bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, "
             "min_salience and max_upscale.",
             {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "cover_screen_cuts": (
+            B,
+            "moves: cover every edit cut between screen shots, outside max_per_min and min_gap_s: alternate a small "
+            "screen reframe (plus a camera-card pop when the card is present), or crossfade when no safe reframe fits.",
+            {},
         ),
         "max_per_min": (
             F,
@@ -986,6 +1055,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on.",
             {},
         ),
+        "consistent": (
+            B,
+            "Choose one face-relative crop, size and corner for the take. Automatic placement changes only after at "
+            "least 20 seconds of sustained obstruction, through a recorded eased transition.",
+            {},
+        ),
         "style": (
             S,
             "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
@@ -994,8 +1069,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "corner": (
             S,
-            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
-            "frontal tie-break; "
+            "camoverlay: auto chooses the duration-weighted calmer take-wide corner when consistent is true; with "
+            "consistent false it follows face yaw per sentence group and uses screen busyness as the frontal tie-break; "
             "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
             "corresponding bottom corner.",
             {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},
@@ -1034,6 +1109,13 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "morph_s": (F, "camoverlay: seconds of the eased pop in and out.", {"minimum": 0, "maximum": 2}),
         "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
+        "keep_foreground": (
+            S,
+            "cutout: auto builds a rush-cached static mask from consistently segmented foreground attached to the "
+            "presenter (for example a desk microphone), unions it into every scoped overlay alpha and clamps that "
+            "region over time; off uses the matte unchanged.",
+            {"enum": ["auto", "off"]},
+        ),
     },
     "captions": {
         "mode": (
@@ -1149,6 +1231,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "audio_bitrate": (S, "AAC bitrate of the master (stereo; YouTube recommends 384k).", {}),
         "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
         "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),
+        "bumper_transition_s": (
+            F,
+            "Picture dissolve and presenter-tail overlap at intro/outro sting edges (s); 0 explicitly asks for hard cuts.",
+            {"minimum": 0, "maximum": 1},
+        ),
         "export_timeline": (
             B,
             "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master.",
@@ -1183,6 +1270,16 @@ SPEC: dict[str, dict[str, tuple]] = {
             F,
             "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
             {"minimum": 0},
+        ),
+        "min_lead_s": (
+            F,
+            "edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "caption_min_contrast": (
+            F,
+            "captions_render gate: minimum measured contrast of an emphasis card's glyphs against its backing plate.",
+            {"minimum": 1, "maximum": 21},
         ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
@@ -1242,6 +1339,16 @@ SPEC: dict[str, dict[str, tuple]] = {
             "vertical masters also keep clear of each vertical platform's UI bands.",
             {"minimum": 0, "maximum": 0.25},
         ),
+        "overlay_min_variance": (
+            F,
+            "overlays_not_blank gate: minimum greyscale variance inside a visible graphics box at its sampled frames.",
+            {"minimum": 0},
+        ),
+        "overlay_min_edge_density": (
+            F,
+            "overlays_not_blank gate: minimum share of strong horizontal or vertical detail edges inside a visible graphics box.",
+            {"minimum": 0, "maximum": 1},
+        ),
         "min_vmaf": (
             F,
             "VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold "
@@ -1254,7 +1361,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "llm": (
             B,
             "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
-            "title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise).",
+            "title variants, a description lead, tags and at least eight complementary thumbnail-copy candidates "
+            "(all validated by code; rules otherwise).",
             {},
         ),
         "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
@@ -1275,15 +1383,45 @@ SPEC: dict[str, dict[str, tuple]] = {
         "height": (I, "Thumbnail height.", {"minimum": 64}),
         "text": (S, 'Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none.', {}),
         "max_words": (I, "Scorecard: maximum words of text.", {"minimum": 0}),
+        "presenter_source": (
+            S,
+            "Presenter source for thumbnail cut-outs: auto prefers a dedicated camera rush with a usable face track, "
+            "main uses the primary rush, and cam requests the camera but falls back to main when it is unavailable.",
+            {"enum": ["auto", "main", "cam"]},
+        ),
         "templates": (
             L,
-            "Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, "
-            "thumbnail/text-behind, thumbnail/screen-callout).",
+            "Thumbnail templates, one per candidate in turn (<kind>/<style>). The professional built-ins are "
+            "thumbnail/split (face over a dimmed screen card/grid), thumbnail/screen-callout (chrome-free 2-3x UI "
+            "crop), and thumbnail/text-behind (reaction + transcript-backed number over screen context).",
             {"items": {"type": S}, "minItems": 1},
+        ),
+        "attempts": (
+            I,
+            "Maximum frame/crop/copy/grade combinations tried for each candidate. If none passes every gate, the "
+            "best failed option is kept with a warning in thumbnails.json and the run log.",
+            {"minimum": 1, "maximum": 24},
+        ),
+        "context_zoom": (
+            L,
+            "Minimum and maximum screen-context zoom. Chrome is removed before a salient crop in this 2-3x range is chosen.",
+            {"items": {"type": F, "minimum": 2, "maximum": 3}, "minItems": 2, "maxItems": 2},
+        ),
+        "skin_finish": (
+            F,
+            "Subtle thumbnail-only frequency-separated skin finish with local Lab tone evening (0 = off; capped at "
+            "0.2, pores retained, beard/eyes/brows/lips protected, never generative).",
+            {"minimum": 0, "maximum": 0.2},
+        ),
+        "min_phash_distance": (
+            I,
+            "Minimum 64-bit perceptual-hash Hamming distance from an earlier candidate; lower refuses near-identical patterns.",
+            {"minimum": 1, "maximum": 64},
         ),
         "face_range": (
             L,
-            "Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown.",
+            "Hard gate: presenter face height as a share of thumbnail height, [min, max] (professional default "
+            "[0.40, 0.68]); the full face must also remain inside the frame with margin.",
             {"items": {"type": F, "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 2},
         ),
         "min_contrast": (
@@ -1512,6 +1650,17 @@ def reference_markdown(ports: list[Port] | None = None) -> str:
             if "pattern" in extra and isinstance(t, list):
                 allowed = " or ".join(x for x in (allowed, "`" + extra["pattern"].strip("^$") + "`") if x)
             lines.append(f"| `{k}` | {_tname(t)} | {allowed} | {d.replace('|', '/')} |")
+        if sec == "rushes":
+            for role in ("main", "cam"):
+                delay = keys[role][2]["properties"]["video_delay_ms"]
+                lines += [
+                    "",
+                    f"### [rushes.{role}]",
+                    "",
+                    "| Key | Type | Allowed | What it does |",
+                    "|---|---|---|---|",
+                    f"| `video_delay_ms` | number or string | `auto` | {delay['description']} |",
+                ]
     for port in _ports(ports):
         params = port.params_schema()["properties"]
         if not params:

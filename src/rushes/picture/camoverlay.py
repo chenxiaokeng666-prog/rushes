@@ -5,11 +5,9 @@ Pure functions the ``camoverlay`` stage strings together; no profile or run fold
 - **Framing** is a static crop of the camera round the median face box of the analyze track (a camera framing, not a
   tracker, so it never wobbles), sized relative to the face: the face fills ``face_share`` (profile key) of a 16:9
   rounded frame, ``CIRCLE_FACE_SHARE`` of a circle; the cut-out takes a wide crop from above the head to the frame bottom.
-- **Corners**: pieces are joined into sentence groups (a new group starts where a piece shares no sentence with the one
-  before), and the corner choice is made per group only, so the overlay never moves mid-sentence. Each group's yaw is
-  taken from its source spans in the smoothed analyze track; confident yaw controls the side, with hysteresis, while
-  screen busyness breaks a frontal tie. Gaze and busyness moves both observe ``min_dwell``; missing pose holds the
-  previous side. The overlay ducks out for a group where both corners are busier than ``hide_busy``.
+- **Corners**: consistent mode chooses one duration-weighted calmer corner for the take and ignores short salience;
+  only at least 20 seconds of continuous obstruction can make a recorded cubic-eased move. Legacy per-group yaw,
+  busyness, dwell and hiding remain available with ``consistent = false``.
 - **Spans**: consecutive groups on one corner in one style are one overlay clip; each span pops in and out over
   ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge), except
   next to a presenter appearance (the layout stage), where the card grows into the full frame instead
@@ -37,6 +35,7 @@ CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
 DEFAULT_SIDE = "right"
 GAZE_YAW = 0.1  # enter the left/right gaze state only past this magnitude
 GAZE_RELEASE = 0.05  # leave that state only on returning this close to frontal (hysteresis against pose jitter)
+CONSISTENT_HOLD_S = 20.0  # sustained obstruction before an automatic take-wide placement may change
 
 # Framing, relative to the median face box (so it fits any person, camera and distance).
 ROUNDED_ASPECT = 16 / 9
@@ -64,8 +63,19 @@ SCORE_TRIM = 0.15  # s trimmed off both ends of a group before scoring (the cut'
 
 
 # ------------------------------------------------------------------------------------------------- framing
-def _median_face(face_track: dict) -> tuple[float, float, float, float] | None:
-    boxes = [s["box"] for s in face_track.get("faces") or [] if s.get("box")]
+def _median_face(
+    face_track: dict, spans: Sequence[tuple[float, float]] | None = None
+) -> tuple[float, float, float, float] | None:
+    """One robust face box for the take (or its visible overlay spans).
+
+    Analyze already smooths the track. Collapsing all eligible samples to one median box is the overlay crop's
+    dead-zone: ordinary tracking motion never changes the crop at all, while an outlier cannot move it.
+    """
+    boxes = [
+        s["box"]
+        for s in face_track.get("faces") or []
+        if s.get("box") and (not spans or any(float(a) <= float(s["t"]) < float(b) for a, b in spans))
+    ]
     if not boxes:
         return None
     a = np.asarray(boxes, float)
@@ -85,7 +95,12 @@ def _fit(cx: float, top: float, w: float, h: float, src_w: int, src_h: int) -> t
 
 
 def framing(
-    face_track: dict, style: str, src_w: int, src_h: int, face_share: float = DEFAULT_FACE_SHARE
+    face_track: dict,
+    style: str,
+    src_w: int,
+    src_h: int,
+    face_share: float = DEFAULT_FACE_SHARE,
+    spans: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[int, int, int, int]:
     """Static crop ``(x, y, w, h)`` in camera pixels round the median face box of an analyze rush record
     (``{"faces": [{"t", "box": [x, y, w, h] (0..1) | None}]}``). Without any face box: the whole picture for
@@ -93,7 +108,7 @@ def framing(
     rounded frame."""
     if style not in STYLES:
         raise ValueError(f"unknown camera overlay style {style!r} (known: {', '.join(STYLES)})")
-    face = _median_face(face_track)
+    face = _median_face(face_track, spans)
     if face is None:
         if style == "circle":
             s = min(src_w, src_h) // 2 * 2
@@ -221,6 +236,9 @@ def corner_decisions(
         reason = f"camoverlay.corner = {configured!r} pins {corner}"
         return [{"corner": corner, "reason": reason} for _ in groups]
 
+    if bool(cfg.get("consistent", False)):
+        return _consistent_corner_decisions(groups, scores, cfg)
+
     busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
     hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
     side, gaze_state = DEFAULT_SIDE, None
@@ -260,6 +278,66 @@ def corner_decisions(
             else:
                 reason += f"; holds {side} until min_dwell ({elapsed:g} < {dwell:g} s)"
         out.append({"corner": side, "reason": reason})
+    return out
+
+
+def _consistent_corner_decisions(groups: list[dict], scores: dict[str, list[float]], cfg: dict) -> list[dict]:
+    """Take-wide automatic placement with only sustained, recorded changes.
+
+    The duration-weighted calmer side wins once for the take. A change is possible only after the current side has
+    been obstructed continuously for at least 20 seconds (and the placement has been held that long); the decision
+    records the eased transition consumed by the renderer and QA. Short-lived salience can therefore never twitch the
+    card, and a busy group never makes it disappear.
+    """
+    if not groups:
+        return []
+    weights = [max(0.0, float(g["t1"]) - float(g["t0"])) for g in groups]
+    totals = {side: sum(float(scores[side][i]) * weights[i] for i in range(len(groups))) for side in SIDES}
+    side = min(SIDES, key=lambda s: (totals[s], s != DEFAULT_SIDE))
+    hold = max(CONSISTENT_HOLD_S, float(cfg.get("min_dwell", 0.0)))
+    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
+    placed = float(groups[0]["t0"])
+    obstructed_since: float | None = None
+    previous_t1: float | None = None
+    out: list[dict] = []
+    for i, g in enumerate(groups):
+        t0, t1 = float(g["t0"]), float(g["t1"])
+        if previous_t1 is not None and t0 > previous_t1 + 1e-6:
+            obstructed_since = None  # a hidden/gapped card cannot prove continuous screen obstruction
+        other = "left" if side == "right" else "right"
+        wants_move = float(scores[side][i]) > busy and float(scores[other][i]) < calm * float(scores[side][i])
+        if obstructed_since is not None and t0 - obstructed_since >= hold and t0 - placed >= hold and wants_move:
+            old = side
+            side, placed, obstructed_since = other, t0, None
+            duration = min(float(cfg.get("morph_s", 0.35)), max(0.0, (t1 - t0) / 2))
+            out.append(
+                {
+                    "corner": side,
+                    "reason": f"sustained screen salience moves {old} to {side} after at least {hold:g} s",
+                    "transition": {
+                        "from": normalise_corner(old),
+                        "to": normalise_corner(side),
+                        "at": t0,
+                        "duration_s": duration,
+                        "ease": "cubic-in-out",
+                    },
+                }
+            )
+            previous_t1 = t1
+            continue
+        if wants_move:
+            obstructed_since = t0 if obstructed_since is None else obstructed_since
+            detail = f"screen salience has held for {t1 - obstructed_since:g} of {hold:g} s"
+        else:
+            obstructed_since = None
+            detail = "no sustained obstruction"
+        out.append(
+            {
+                "corner": side,
+                "reason": f"consistent take-wide placement chooses {side} (weighted scores {totals}); {detail}",
+            }
+        )
+        previous_t1 = t1
     return out
 
 
@@ -475,7 +553,14 @@ class Styler:
         self.ring = ring_alpha(style, w, h, W)
         self._full: tuple[np.ndarray, np.ndarray] | None = None  # (A, shadow) at vis 1, box styles
 
-    def frame(self, cam: np.ndarray, vis: float = 1.0, matte: np.ndarray | None = None) -> np.ndarray:
+    def frame(
+        self,
+        cam: np.ndarray,
+        vis: float = 1.0,
+        matte: np.ndarray | None = None,
+        scale: float = 1.0,
+        at: tuple[float, float] | None = None,
+    ) -> np.ndarray:
         cw, ch = self.canvas
         out = np.zeros((ch, cw, 4), np.uint8)
         if vis <= 0.002:
@@ -486,16 +571,22 @@ class Styler:
         img = cam.astype(np.float32)
         a = self.shape if self.shape is not None else shape_alpha("cutout", w, h, matte)
         ring = self.ring
-        x, y = float(self.at[0]), float(self.at[1])
+        x, y = (float(v) for v in (at or self.at))
+        draw_scale = max(0.01, float(scale))
         if self.style == "cutout":
             y += (1 - vis) * (h * 1.06 + 40 * self.W / 1920)  # sinks below the bottom edge
         elif vis < 1:  # box styles: 92 -> 100 % about the centre, fading in
-            s = POP_SCALE + (1 - POP_SCALE) * vis
-            nw, nh = max(1, round(w * s)), max(1, round(h * s))
+            draw_scale *= POP_SCALE + (1 - POP_SCALE) * vis
+        if abs(draw_scale - 1.0) > 1e-6:
+            nw, nh = max(1, round(w * draw_scale)), max(1, round(h * draw_scale))
             x += (w - nw) / 2
             y += (h - nh) / 2
-            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh)) * vis
-            ring = _resize(ring, (nw, nh)) * vis if ring is not None else None
+            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh))
+            ring = _resize(ring, (nw, nh)) if ring is not None else None
+        if self.style != "cutout" and vis < 1:
+            a = a * vis
+            if ring is not None:
+                ring = ring * vis
         if ring is not None:
             img = img * (1 - ring[..., None]) + 255 * ring[..., None]
         xi, yi = int(round(x)), int(round(y))
@@ -507,7 +598,8 @@ class Styler:
             A[y0:y1, x0:x1] = a[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
             col[y0:y1, x0:x1] = img[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
         if self.shadow:
-            if self.shape is not None and vis >= 1:
+            fixed_at = at is None or all(abs(float(v) - float(base)) <= 1e-6 for v, base in zip(at, self.at, strict=True))
+            if self.shape is not None and vis >= 1 and abs(draw_scale - 1.0) <= 1e-6 and fixed_at:
                 if self._full is None:
                     self._full = (A, _shadow(A, self.W))
                 sh = self._full[1]
@@ -556,12 +648,13 @@ def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, p
     from .skin import SWS_FLAGS  # noqa: PLC0415
 
     f0, n = int(src["f0"]), int(src["frames"])
+    tail_clone = max(0, int(src.get("tail_clone", TAIL_CLONE)))
     w, h = size
     cx, cy, cw, chh = (int(v) for v in crop)
     ss = max(0.0, f0 / fps - PREROLL_S)
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f0 + n},setpts=PTS-STARTPTS,"
+    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={tail_clone},trim=start_pts={f0}:end_pts={f0 + n},setpts=PTS-STARTPTS,"
     vf += f"crop={cw}:{chh}:{cx}:{cy},"
     if pix == "rgb24":
         m, r = src.get("matrix") or "bt709", src.get("range") or "tv"
@@ -676,7 +769,12 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
                 mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
             for j, cam in enumerate(_decode(src, run["crop"], (ow, oh), fps, "rgb24")):
                 vis = visibility((base + j) / fps, dur, bool(run.get("enter")), bool(run.get("exit")), morph)
-                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None)
+                at = None
+                if move := run.get("move"):
+                    move_frames = max(2, int(move["frames"]))
+                    q = _ease(min(1.0, (base + j) / move_frames))
+                    at = tuple(float(a) + q * (float(b) - float(a)) for a, b in zip(move["from"], move["to"], strict=True))
+                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None, at=at)
 
         # a covered cut is dissolved on the styled RGBA frames, so the silhouette and shadow mix with the picture
         for fr in dissolve_joins((styled(src, base), bool(src.get("dissolve"))) for src, base in zip(run["sources"], starts)):

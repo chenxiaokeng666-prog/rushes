@@ -31,7 +31,7 @@ from ..media import count_frames, output_colour, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render import ff
-from ..timeline import from_dicts, load_pieces, output_fps
+from ..timeline import TAIL_CLONE, from_dicts, load_pieces, output_fps, video_tail_clone_frames
 from ..util import filter_script_flag, log
 from .broll import broll_input, load_spans
 from .matte import _coverage, _has_face, rush_frames
@@ -128,10 +128,11 @@ def blocked_intervals(ctx: Ctx, ing: dict, fps: float, track: dict | None) -> li
         return out
     cam_path, cam_off = placed[0][1], placed[0][2]
     n_rush = rush_frames(cam_path, fps)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
     for p, _, _ in placed:
         if p.frames <= 0:
             continue
-        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps)
+        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps, tail_clone)
         if why is None and _has_face(track, p.src0, p.src1) is False:
             why = "no face in the camera"
         if why:
@@ -163,7 +164,7 @@ def no_face(track: dict, t0: float, t1: float) -> list[tuple[float, float]]:
 def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: float, colour, dst: Path) -> None:  # noqa: ANN001
     """One appearance: the camera ``sources`` (``{path, f0, frames}`` at the output rate, in order) cropped and
     scaled to fill ``size``, lossless FFV1, exactly ``sum(frames)`` frames."""
-    from ..engines.matte import PREROLL_S, TAIL_CLONE  # noqa: PLC0415
+    from ..engines.matte import PREROLL_S  # noqa: PLC0415
     from ..media import cfr_filter  # noqa: PLC0415
 
     W, H = size
@@ -179,7 +180,8 @@ def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: fl
         ss = max(0.0, f0 / fps - PREROLL_S)
         cmd += (["-ss", f"{ss:.6f}"] if ss > 0 else []) + ["-i", str(s["path"])]
         vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-        vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f0 + int(s['frames'])},"
+        tail_clone = max(0, int(s.get("tail_clone", TAIL_CLONE)))
+        vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={tail_clone},trim=start_pts={f0}:end_pts={f0 + int(s['frames'])},"
         vf += f"setpts=PTS-STARTPTS,crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,setsar=1,{colour.tag()},format=yuv420p"
         chains.append(f"[{k}:v:0]{vf}[s{k}]")
     graph = ";".join(chains)
@@ -207,16 +209,81 @@ def transition_frames(f0: int, f1: int, total: int, secs: float, fps: float) -> 
     return (0 if f0 <= 0 else n), (0 if f1 >= total else n)
 
 
-def cam_sources(placed: list, f0: int, f1: int, fps: float, cam_path: Path, cam_off: float, col) -> list[dict]:  # noqa: ANN001
+def cam_sources(
+    placed: list,
+    f0: int,
+    f1: int,
+    fps: float,
+    cam_path: Path,
+    cam_off: float,
+    col,
+    ctx: Ctx | None = None,
+    prefer: str | None = None,
+    tail_clone: int = TAIL_CLONE,
+) -> list[dict]:  # noqa: ANN001
     """The camera frames of output frames ``[f0, f1)``: one source per piece it crosses."""
     out = []
-    for p, _, _ in placed:
+    for k, (p, _, _) in enumerate(placed):
         a, z = max(f0, p.f0), min(f1, p.f1)
         if z <= a:
             continue
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
-        out.append({"path": str(cam_path), "f0": s0 + (a - p.f0), "frames": z - a, "matrix": col.matrix, "range": col.src_range})
+        source, source_f0 = cam_path, s0 + (a - p.f0)
+        processed_source = False
+        if ctx is not None and prefer:
+            processed = None
+            if prefer == "bokeh":
+                from .bokeh import bokeh_piece  # noqa: PLC0415
+
+                processed = bokeh_piece(ctx, "cam", f"{k:04d}")
+            if processed is None:
+                from .skin import skinned_piece  # noqa: PLC0415
+
+                processed = skinned_piece(ctx, "cam", f"{k:04d}")
+            if processed is not None:
+                source, source_f0 = processed, a - p.f0
+                processed_source = True
+        out.append(
+            {
+                "path": str(source),
+                "f0": source_f0,
+                "frames": z - a,
+                "matrix": col.matrix,
+                "range": col.src_range,
+                "tail_clone": TAIL_CLONE if processed_source else tail_clone,
+            }
+        )
     return out
+
+
+def refresh_face_clips(ctx: Ctx, prefer: str) -> None:
+    """Rebuild layout's full-frame camera clips from completed skin/bokeh pieces, preserving its timing and crop."""
+    doc = load(ctx) or {}
+    appearances = list(doc.get("appearances") or [])
+    if not appearances:
+        return
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    if not ing.get("cam"):
+        return
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
+    placed = load_pieces(ctx, "cam")
+    cam_path, cam_off = placed[0][1], placed[0][2]
+    vs = video_stream(probe(cam_path))
+    if vs is None:
+        raise StageFailed(f"layout: {cam_path.name} has no video stream", fix="check the camera file; re-run ingest")
+    col = output_colour(vs)
+    size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
+    crop = tuple(doc["crop"])
+    for n, appearance in enumerate(appearances):
+        b0, b1 = (int(v) for v in appearance.get("body") or (appearance["f0"], appearance["f1"]))
+        if b1 <= b0:
+            continue
+        dst = Path(appearance.get("clip") or ctx.w(DIR) / f"face-{n:04d}.mkv")
+        sources = cam_sources(placed, b0, b1, fps, cam_path, cam_off, col, ctx=ctx, prefer=prefer, tail_clone=tail_clone)
+        render_face(sources, crop, size, fps, col, dst)
+    log(f"layout: refreshed {len(appearances)} full-frame camera clip(s) from {prefer}")
 
 
 @stage(
@@ -248,6 +315,7 @@ def layout(ctx: Ctx) -> None:
         return
     edl = read_artifact(ctx.w("edl.json"), "edl")
     fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
     runtime = float(edl["runtime"])
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     sents = read_artifact(ctx.w("sentences.json"), "sentences") if ctx.w("sentences.json").exists() else []
@@ -304,7 +372,8 @@ def layout(ctx: Ctx) -> None:
         n_in, n_out = transition_frames(f0, f1, total, xfade, fps) if morph else (0, 0)
         b0, b1 = f0 + n_in, f1 - n_out  # with the morph, camoverlay draws [f0, b0) and [b1, f1) from the camera itself
         dst = out_dir / f"face-{n:04d}.mkv"
-        render_face(cam_sources(placed, b0, b1, fps, cam_path, cam_off, col), crop, (W, H), fps, col, dst)
+        sources = cam_sources(placed, b0, b1, fps, cam_path, cam_off, col, tail_clone=tail_clone)
+        render_face(sources, crop, (W, H), fps, col, dst)
         d = (f1 - f0) / fps
         fin = 0.0 if (morph or f0 == 0) else min(xfade, d / 3)
         fout = 0.0 if (morph or f1 >= total) else min(xfade, d / 3)

@@ -29,6 +29,28 @@ placed on something the speaker says, and its reason says what, in his words:
 Every move records its moment (`moment`: sentence id, score, salience reason, cues, text, delivery cues) in
 `work/moves.json`.
 
+### Screen reframing (hands-off default)
+
+`screen.reframe = "auto"` is independent of decorative camera moves and remains active with `moves.style = "off"`.
+On screen-layout pieces the stage samples the main screen rush once and writes the evidence to `work/screen.json`:
+the median content rectangle across the samples, OCR availability and line heights, and the exact held/eased segments.
+The main source file is a stage input, so a changed screen recording invalidates this analysis.
+
+- With `screen.crop_chrome = true`, the shared thumbnail/screen detector removes stable browser tab, address and
+  bookmark bars, window title bars, and bottom or side OS taskbars. Optional OCR recognises browser words and clocks;
+  full-width/height separators plus band texture are the offline fallback. The crop fits the output aspect inside the
+  detected content rectangle.
+- The target combines cursor-like high-contrast detail, changed pixels between samples, OCR words matching transcript
+  words within three seconds, and general UI/text density. A camera-overlay box is penalised, so meaningful UI is not
+  placed under the presenter card.
+- Body text is targeted at 1.2% or more of output height. A 4K screen with no OCR evidence starts at 1.6x; the absolute
+  zoom is capped by `screen.max_zoom` (2.5x by default) and scaled down for sources below 4K. Framing holds for about
+  four seconds, with a short eased pan to a stronger target; it never continuously wanders.
+
+These absolute `screen-reframe` holds and pans replace the older decorative Ken Burns/cut-cover transform on the same
+screen piece. They live in `work/moves.json`, so render still has one authoritative transform path and applies one
+source-resolution perspective crop before the picture fit.
+
 - **Punch-in scales and framing.** The scale is the style's larger one for a moment of 0.75 or more (or right after a
   cut retake, filler or false start), otherwise the smaller; two punch-ins in a row never share a scale. Two punch-ins
   are never neighbours (the cut after a punch-in is already covered by the return to wide). A chapter start resets to
@@ -36,7 +58,7 @@ Every move records its moment (`moment`: sentence id, score, salience reason, cu
   framing.
 - **Jump cuts are covered by the quiet category, not by more moves.** Moves are rare on purpose, so the jump cuts
   between them are handled by **cut covers** (below). `moves_jump_cuts` only checks cuts with no exemption and no
-  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing, and when a cut recorded as `no visible jump` carries a measured face jump (`cuts[].jump_px`) of 6 px or more. Without a face engine every cut records `no face track`; without `salience.json` no move is placed but the covers still are.
+  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing, and when a cut recorded as `no visible jump` carries a measured face jump (`cuts[].jump_px`) of 6 px or more. On a screen-main take, coverage does not require a face in the screen recording. Without `salience.json` no decorative move is placed but the covers still are.
 - **Ken Burns text cap.** Capped where on-screen text would go soft. With OCR line heights (scan) under 18 output
   pixels the move stays lossless; without that evidence it is lossless only, up to the headroom: a 4K or 1440p screen
   on a 1080p master still moves, an equal-size screen gets no Ken Burns.
@@ -60,8 +82,8 @@ at 1080p) and chooses:
 | 30 px and up | a **static reframe**: the piece after the cut is held at a fixed scale (subtle 1.07x, energetic 1.10x, within the headroom cap), centred on the face, then the next cut returns to wide, so framings alternate; no animation | `cover:...` `static reframe 1.07x: the face jumps 58 px at the cut (1080p)` |
 
 A cut where a retake, filler or false start was cut is always covered (a dissolve at least, even when the face did not move), whatever `max_per_min` and `min_gap_s` say. A static reframe needs room: a piece that already has a move, a neighbour whose framing would then match, or a scale
-cap under 1.04x fall back to a dissolve. Chapter starts, screen pieces and cuts hidden under the opaque part of a
-B-roll span get no cover (a cover under a span's opaque part is dropped; a hidden cut is exempt as before). Covers are
+cap under 1.04x fall back to a dissolve. Chapter starts and cuts hidden under the opaque part of a B-roll span get no
+cover (a cover under a span's opaque part is dropped; a hidden cut is exempt as before). Covers are
 decisions with ids `cover:<hash>`, listed in the review pack's moves section next to the moves; rejecting one writes
 the usual `moves` veto (`kind` `cut-cover` or `dissolve`) and removes exactly that cover. Static covers sit in
 `moves.json` `moves` (kind `cut-cover`, `ease` `hold`, so captions, graphics and the camera overlay keep clear of the
@@ -72,6 +94,14 @@ frame, mixes it in and drops it, so the windows together equal one window. With 
 jump cuts still get a dissolve (it needs no scale); qa fails a `cover: "dissolve"` cut with no record in `dissolves`
 and a `no visible jump` cut with no measured `jump_px`. B-roll hides a cut only in a span's opaque frames
 (`rushes.broll.opaque_frames`); a `screen+cam` span, whose presenter card shows the A-roll without the moves, hides no cut while `camoverlay.enabled` is on (that setting is part of the moves key). A covered cut inside such a card is tagged `cuts[].card`; camoverlay then mixes the 2-frame dissolve into the card's own pieces (the styled RGBA frames: picture, cut-out silhouette and shadow alike) (same frame count, `camoverlay.json` `dissolves`), and `moves_jump_cuts` counts the cut as covered only when that record exists.
+
+With `moves.cover_screen_cuts = true` (the default), every visible cut between screen pieces gets deterministic
+coverage even though the main rush has no face. The planner alternates wide screen framing with a subtle zoom toward
+the known salient region (centred when none is known), capped by `moves.max_upscale`. When the camera overlay is
+visible it remains unchanged: the screen reframe alone covers the screen cut. If no safe framing change fits, the
+base picture crossfades for `layout.transition_s`. These covers remain outside `max_per_min` and `min_gap_s`, and
+`cuts[].coverage` records `screen-zoom`, `screen-reframe`, or `crossfade` for QA and review. This safety
+switch remains active when `moves.style = "off"`; set `moves.cover_screen_cuts = false` to disable it explicitly.
 
 ### Density: why these defaults
 
@@ -124,9 +154,12 @@ camera overlay scores every screen area a corner can show over the moves. These 
 
 ## Writes
 
+- `work/screen.json` (`rushes.screen/1`): the cache-keyed sampled analysis, median source-pixel `content_rect`, OCR and
+  estimated line-height evidence, warnings, and the screen segments mirrored into the authoritative moves artifact.
 - `work/moves.json` (`rushes.moves/1`): the style and its resolved limits (`max_per_min`, `min_gap_s`, `min_salience`), the headroom, every move (`id`, `kind`,
   `out0`/`out1`, `f0`/`f1`, `scale0`/`scale1`, `centre` start and end, `ease`, `reason`, `moment`, `upscale`, its Take-time
-  anchor) and every jump cut with its exemption. Moves may carry an explicit `path` of keyframes instead of an ease.
+  anchor) and every jump cut with its exemption and coverage choice. Screen cuts may also carry the requested camera
+  overlay pop. Moves may carry an explicit `path` of keyframes instead of an ease.
 
 Each move is an R2 decision `move:<hash>` (kind, rush, Take time of its first frame) and is listed in the review pack.
 A `reject` of a `move:` id in `rushes feedback` writes an edits.json `moves` veto (`{kind, t, hide}`); the stage leaves
@@ -145,7 +178,12 @@ why.
 - `moves_smooth`: per move the sampled scale and centre are monotonic, and the largest frame-to-frame second
   difference is at most half the largest first difference (a stepped, zoompan-like path fails).
 - `moves_softness`: effective upscale at most `max_upscale`.
-- `moves_jump_cuts`: every jump cut that is not exempt changes the scale by at least 0.04.
+- `moves_jump_cuts`: every jump cut that is not exempt has a verified framing change or crossfade; this includes
+  visible cuts on screen-main takes.
+- `screen_readable`: sampled rendered screen text is estimated at 1.2% or more of master height, from OCR boxes or an
+  edge-component estimate. It warns by default, so uncertain/no-OCR evidence does not stop a hands-off run.
+- `no_os_chrome`: sampled master frames on screen segments contain no detected browser/OS chrome. This is a failure;
+  the default `screen.crop_chrome = true` means a hands-off rerun from moves performs the crop again.
 
 ## How to drive it
 
@@ -154,4 +192,5 @@ rushes run <take> --profile talking-head
 rushes run <take> --set moves.style=energetic --only moves render
 rushes run <take> --set moves.style=off
 rushes run <take> --set moves.over_headroom=warn --set moves.max_upscale=1.15
+rushes run <take> --set screen.reframe=off
 ```

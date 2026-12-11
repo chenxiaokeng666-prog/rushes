@@ -13,6 +13,13 @@ export const ALLOWED = new Set([
   'BlueOak-1.0.0', 'Zlib', 'Python-2.0', 'CC-BY-4.0',
 ]);
 
+// Packages whose package.json has no "license" field but whose LICENSE file was read and is permissive. Pinned to a
+// version: a new version is read again before it is added here. The check also confirms the file still starts with the
+// licence's own title when node_modules is present.
+export const REVIEWED = new Map([
+  ['svelte-toolbelt@0.10.7', { licence: 'MIT', title: 'MIT License' }], // bits-ui helper; LICENSE is MIT
+]);
+
 /** True when an SPDX expression is satisfiable with allowed licences only (OR: any side, AND: both sides). */
 export function permissive(expr) {
   if (!expr || typeof expr !== 'string') return false;
@@ -76,7 +83,12 @@ export function check(lockPath, { dev = false } = {}) {
     if (entry.dev && !dev) continue;
     if (entry.link) continue;
     const name = key.replace(/^.*node_modules\//, '');
-    const licence = licenceOf(entry, dir, key);
+    let licence = licenceOf(entry, dir, key);
+    const rev = !licence && REVIEWED.get(`${name}@${entry.version}`);
+    if (rev) {
+      const lf = path.join(dir, key, 'LICENSE');
+      licence = !fs.existsSync(lf) || fs.readFileSync(lf, 'utf8').trimStart().startsWith(rev.title) ? rev.licence : null;
+    }
     rows.push({ name, version: entry.version ?? '', licence, ok: permissive(licence), dev: !!entry.dev });
   }
   return rows;

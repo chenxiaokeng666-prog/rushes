@@ -99,6 +99,42 @@
           "$ref": "#/$defs/pose",
           "description": "Nose position between eye line and mouth against the frontal midpoint, 0 = level, positive = head down."
         },
+        "eyes_open": {
+          "oneOf": [
+            {"type": "boolean"},
+            {"$ref": "#/$defs/unit"}
+          ],
+          "description": "Optional eye-openness signal from the face engine; true or values at least 0.45 are open."
+        },
+        "eye_open": {
+          "oneOf": [
+            {"type": "boolean"},
+            {"$ref": "#/$defs/unit"}
+          ],
+          "description": "Compatibility spelling for an optional eye-openness signal."
+        },
+        "eye_openness": {
+          "$ref": "#/$defs/unit",
+          "description": "Optional normalised eye-openness signal."
+        },
+        "ear": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional eye-aspect ratio; values at least 0.18 are treated as open."
+        },
+        "blink": {
+          "type": "boolean",
+          "description": "Optional blink classification from the face engine."
+        },
+        "motion": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional normalised motion magnitude; values at most 0.04 are considered settled."
+        },
+        "settled": {
+          "type": "boolean",
+          "description": "Optional face-engine classification that this sample is not mid-motion."
+        },
         "frontal": {
           "type": "boolean"
         },

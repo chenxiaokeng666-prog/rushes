@@ -18,6 +18,52 @@ from .conftest import SAMPLE_ARGS, has_ffmpeg
 QA_KEYS = {"qa.matte_stability": 0.01, "qa.matte_min_area": 0.02, "qa.overlay_margin": 0.02, "qa.min_vmaf": 90.0}
 
 
+def test_blank_frame_and_soft_insert_edge_detectors_use_pixels_not_render_metadata():
+    from rushes.stages.qa import flat_frame_indices, soft_edge_metric
+
+    rng = np.random.default_rng(4)
+    textured = rng.integers(0, 255, (20, 18, 32), dtype=np.uint8)
+    textured[7] = 18
+    assert flat_frame_indices(textured) == [7]
+    hard = np.zeros((20, 18, 32), np.uint8)
+    hard[10:] = 220
+    assert soft_edge_metric(hard, 10, 5)["hard"] is True
+    soft = np.zeros_like(hard)
+    for i in range(5, 15):
+        soft[i] = round((i - 5) / 9 * 220)
+    soft[15:] = 220
+    assert soft_edge_metric(soft, 10, 5)["hard"] is False
+
+
+def test_emphasis_hold_gate_checks_ocr_and_contrast(ctx_factory, monkeypatch):
+    from PIL import Image, ImageDraw
+
+    from rushes.stages import qa
+
+    ctx = ctx_factory(**{"qa.caption_min_contrast": 4.5})
+    image = Image.new("RGB", (640, 360), "#777777")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((190, 250, 450, 330), fill="#101010")
+    draw.rectangle((230, 270, 410, 310), fill="white")  # synthetic high-contrast glyph region
+    monkeypatch.setattr(qa, "_screen_sample", lambda *_a, **_k: image)
+    monkeypatch.setattr(qa, "caption_ocr_text", lambda _im: ("24/7", "rapidocr"))
+    r = qa.QARun(ctx=ctx, Q={"caption_min_contrast": 4.5}, master=Path("master.mp4"), probe={})
+    r._arts["work/edl.json"] = {"fps": 30.0, "runtime": 2.0}
+    r._arts["out/master.json"] = {"intro_frames": 0}
+    captions = {
+        "mode": "emphasis",
+        "cues": [{"t0": 0.2, "t1": 1.4, "text": "24/7"}],
+        "placement": {"cues": [{"box": [190 / 640, 250 / 360, 260 / 640, 80 / 360]}]},
+    }
+    qa.captions_render_gate(r, captions)
+    assert r.gates["captions_render"] is True
+    monkeypatch.setattr(
+        qa, "caption_ocr_text", lambda _im: ("12 PM", "rapidocr")
+    )  # different text (stray plate marks alone are tolerated)
+    qa.captions_render_gate(r, captions)
+    assert r.gates["captions_render"] is False
+
+
 # ------------------------------------------------------------------------------------------------ picture layer
 
 
@@ -74,11 +120,105 @@ def test_picture_layer_without_its_stage_module_records_a_reason(ctx_factory, mo
     assert g == {} and "not checked" in info["picture_gates"]["fakepic"]
 
 
+@pytest.mark.parametrize(("lag_ms", "passes"), [(-133, True), (-33, False)])
+def test_lip_sync_gate_uses_natural_lead_and_two_frame_tolerance(ctx_factory, monkeypatch, lag_ms, passes):
+    from rushes.stages import qa
+
+    rows = [
+        {"t": i * 7, "duration": 6, "lag_frames": -4, "lag_ms": lag_ms, "corr": 0.4, "peak_ratio": 3, "face": 1} for i in range(2)
+    ]
+    measured = {
+        "windows": rows,
+        "used": 2,
+        "lag_ms": lag_ms,
+        "spread_frames": 0,
+        "signal": "jawOpen",
+        "low_confidence": False,
+    }
+    monkeypatch.setattr("rushes.models.model_path", lambda _name: Path("face-landmarker.task"))
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: measured)
+    ctx = ctx_factory()
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
+    r._arts |= {
+        "work/edl.json": {"out_fps": 30.0},
+        "out/master.json": {"intro_frames": 0},
+        "work/layout.json": {"appearances": [{"body": [0, 360]}]},
+        "work/ingest.json": {"main": "main.mp4", "cam": "cam.mp4", "video_delays": {"cam": {"video_delay_ms": 300}}},
+    }
+    qa.lip_sync_gate(r)
+    assert r.gates["lip_sync"] is passes
+    if not passes:
+        assert r.info["lip_sync"]["suggested_override"] == "rushes.cam.video_delay_ms = 400"
+
+
+def test_lip_sync_gate_uses_edl_presenter_when_talking_head_has_no_layout_appearances(tmp_path, monkeypatch):
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages import qa
+
+    measured = {
+        "windows": [{"t": 0, "duration": 8, "lag_frames": -4, "lag_ms": -133, "corr": 0.4, "peak_ratio": 3, "face": 1}],
+        "used": 1,
+        "lag_ms": -133,
+        "spread_frames": 0,
+        "signal": "jawOpen",
+        "low_confidence": False,
+    }
+    seen = {}
+
+    def measure(_master, **kwargs):
+        seen["ranges"] = kwargs["ranges"]
+        return measured
+
+    monkeypatch.setattr("rushes.models.model_path", lambda _name: Path("face-landmarker.task"))
+    monkeypatch.setattr("rushes.sync_probe.measure", measure)
+    profile = load("talking-head", hardware="cpu", overrides=["picture.layout=pip"])
+    ctx = Ctx(take=tmp_path / "take", outdir=tmp_path / "run", profile=profile)
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
+    r._arts |= {
+        "work/edl.json": {
+            "out_fps": 30.0,
+            "runtime": 8.0,
+            "pieces": [{"rush": "main", "src0": 1.0, "src1": 9.0, "out0": 0.0, "out1": 8.0, "f0": 0, "f1": 240}],
+        },
+        "out/master.json": {"intro_frames": 0},
+        "work/picture.json": {"layout": "single"},
+        "work/layout.json": {"appearances": []},
+        "work/analysis.json": {
+            "rushes": {
+                "main": {
+                    "face_engine": "face/fake",
+                    "faces": [{"t": t, "box": [0.3, 0.1, 0.4, 0.6], "frontal": True} for t in range(1, 9)],
+                }
+            }
+        },
+    }
+    qa.lip_sync_gate(r)
+    assert r.gates["lip_sync"] is True
+    assert seen["ranges"] == [(0.0, 8.0)]
+
+
 # ------------------------------------------------------------------------------------------------ overlays
 
 
 def _ov(id_, t0, t1, x, y, w, h):
     return {"id": id_, "kind": "graphic", "owner": "graphics", "out0": t0, "out1": t1, "box": {"x": x, "y": y, "w": w, "h": h}}
+
+
+def test_blank_overlay_box_gate_on_synthetic_frames():
+    from rushes.stages.qa import overlays_not_blank_gate
+
+    box = {"x": 0.2, "y": 0.2, "w": 0.6, "h": 0.5}
+    blank = np.full((120, 200, 3), 110, np.uint8)
+    blank[24:84, 40:160] = 18
+    detailed = blank.copy()
+    detailed[45:50, 60:140] = 245
+    detailed[60:65, 70:150] = 245
+    samples = [{"id": "gfx-0", "point": "intro", "frame_index": 2, "box": box, "frame": blank}]
+    ok, info, heal = overlays_not_blank_gate(samples)
+    assert not ok and info["blank"][0]["id"] == "gfx-0" and heal == {"gfx-0": {"head_frames": 3}}
+    ok, info, heal = overlays_not_blank_gate([{**samples[0], "frame": detailed}])
+    assert ok and not info["blank"] and heal == {}
 
 
 def test_overlay_over_a_caption_fails():
@@ -410,6 +550,16 @@ def test_qa_inputs_include_words_and_voice_when_present(ctx_factory):
     assert ctx.w("words_out.json") in paths and ctx.w("voice_edit.wav") in paths
 
 
+def test_qa_declares_lip_sync_fallback_inputs(ctx_factory):
+    from rushes.pipeline import load_stages
+
+    ctx = ctx_factory()
+    st = load_stages()["qa"]
+    assert {"work/analysis.json", "work/picture.json"} <= set(st.need_list(ctx.profile))
+    assert {ctx.w("analysis.json"), ctx.w("picture.json")} <= set(st.input_paths(ctx))
+    assert "picture.layout" in st.reads
+
+
 @pytest.mark.parametrize("stage", ["skin", "bokeh"])
 def test_enabled_pixel_stage_that_changed_nothing_is_a_qa_notice(ctx_factory, stage):
     """An enabled skin or bokeh stage that processed 0 pieces has no gates; qa must still say so (a notice)."""
@@ -428,3 +578,28 @@ def test_enabled_pixel_stage_that_changed_nothing_is_a_qa_notice(ctx_factory, st
     r = qa_mod.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
     qa_mod.notice_family(r)
     assert any(x.startswith(f"{stage}: enabled but no piece") for x in r.notices)
+
+
+def test_caption_ocr_agreement_tolerates_plate_marks_but_not_other_text():
+    from rushes.stages.qa import caption_ocr_matches
+
+    assert caption_ocr_matches("TWO RELIABLE", "‘TWO RELIABLE psu") is True  # stray marks at the plate edge
+    assert caption_ocr_matches("SEVEN PRACTICAL", "SEVEN PRACTlCAL") is True  # one misread glyph
+    assert caption_ocr_matches("THREE USEFUL", "") is None  # nothing read: contrast decides
+    assert caption_ocr_matches("FIVE SMALL", "FOUR LARGE") is False and caption_ocr_matches("ONE TOOL", "ONE TOOL BOX") is True
+
+
+def test_no_blank_frames_allows_the_edits_own_fade_up():
+    from types import SimpleNamespace
+
+    from rushes.stages.qa import insert_picture_gates
+
+    frames = np.full((30, 18, 32), 120, np.uint8)
+    frames[:, :, ::2] = 40  # textured picture
+    frames[0] = 0  # the first frame of a 0.3 s fade-up from black
+    r = SimpleNamespace(master_json={}, fps=10.0, edl={"runtime": 3.0, "fade_in_s": 0.3, "out_fps": 10.0}, gates={}, info={})
+    insert_picture_gates(r, frames)
+    assert r.gates["no_blank_frames"] is True
+    r.edl["fade_in_s"] = 0.0
+    insert_picture_gates(r, frames)
+    assert r.gates["no_blank_frames"] is False and r.info["blank_frames"]["first"][0]["frame"] == 0

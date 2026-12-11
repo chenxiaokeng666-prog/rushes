@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.matte/1",
   "title": "Subject mattes (work/matte.json)",
-  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/matte/<piece>.mkv): the engine and backend that made the alpha, its rate and frame count (exactly the piece's frames, at the output rate) and two measurements the qa gates read. stability: mean share of pixels whose alpha crosses 0.5 between consecutive frames, over static-camera frames only (null when the piece has none). area: mean share of pixels with alpha >= 0.5 over frames where the face track has a face (null when it has none). A piece outside the rush's coverage or without a face is skipped: no alpha file, a reason in skipped.",
+  "description": "Per planned output range (a whole piece keeps its 4-digit key; a partial piece adds its relative frame bounds): the engine/backend, source and output ranges, stride and QA measurements. Only ranges consumed by a pre-matte-known picture stage are present. A range outside the rush or without a face is skipped with a reason and has no alpha file.",
   "type": "object",
   "required": [
     "schema",
@@ -47,16 +47,72 @@
         "string",
         "null"
       ],
-      "description": "Why no piece was matted (matte disabled), else null."
+      "description": "Why no range was matted (matte disabled or no picture consumes alpha), else null."
     },
     "face_track": {
       "type": "boolean",
       "description": "Whether a face track was available to decide which pieces show a face (false: every piece is matted)."
     },
+    "scope_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "The artifact contains consumer-scoped ranges rather than an implicit alpha for every EDL piece."
+    },
+    "stride": {
+      "type": [
+        "string",
+        "integer"
+      ],
+      "enum": [
+        "auto",
+        1,
+        2,
+        3
+      ],
+      "description": "Configured matte.stride; each range records the resolved integer."
+    },
+    "foreground": {
+      "type": "object",
+      "description": "Take-wide stationary foreground mask used by cut-out overlays, cached by rush and sampled segmentation pixels.",
+      "required": [
+        "mode",
+        "algorithm",
+        "file",
+        "samples",
+        "pixels",
+        "cache"
+      ],
+      "properties": {
+        "mode": {
+          "const": "auto"
+        },
+        "algorithm": {
+          "type": "string"
+        },
+        "file": {
+          "const": "foreground.mkv"
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pixels": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache": {
+          "enum": [
+            "hit",
+            "miss"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "pieces": {
       "type": "object",
       "propertyNames": {
-        "pattern": "^[0-9]{4,}$"
+        "pattern": "^[0-9]{4,}(?:-[0-9]{6,}-[0-9]{6,})?$"
       },
       "additionalProperties": {
         "$ref": "#/$defs/piece"
@@ -91,12 +147,46 @@
         "fps": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Rate of the alpha file: the EDL's output rate (alpha frame i is output frame piece.f0 + i)."
+          "description": "Rate of the alpha file: the EDL's output rate (alpha frame i is output frame out[0] + i)."
         },
         "frames": {
           "type": "integer",
           "minimum": 0,
-          "description": "Frames in the alpha file (= the piece's frames); for a skipped piece, the frames it would have had."
+          "description": "Frames in the alpha file (= the planned range's frames); for a skipped range, the frames it would have had."
+        },
+        "piece": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Original EDL piece index."
+        },
+        "out": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Output-frame range [f0, f1) whose pictures may consume this alpha."
+        },
+        "consumers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "bokeh",
+              "camoverlay"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "stride": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "description": "Resolved inference stride for this range."
         },
         "src": {
           "type": "array",
@@ -137,9 +227,31 @@
           "minimum": 0,
           "description": "Refined pieces: the worst block structure the refinement added, 1 = none (qa matte_refine_blocks)."
         },
+        "foreground_flicker": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Mean frame-to-frame alpha change in the take-wide static foreground region after clamping."
+        },
+        "foreground_pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Full-resolution pixels clamped by the static foreground mask."
+        },
+        "foreground_coverage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Minimum per-frame share of static foreground pixels covered by the alpha actually written."
+        },
+        "foreground_dropout": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Worst per-frame share of static foreground pixels missing from the alpha actually written."
+        },
         "skipped": {
           "type": "string",
-          "description": "Why this piece has no alpha (outside the rush's coverage, or no face in the face track)."
+          "description": "Why this planned range has no alpha (outside the rush's coverage, or no face in the face track)."
         }
       },
       "additionalProperties": false

@@ -141,7 +141,13 @@ def _run(tmp_path: Path, take: Path, *sets: str) -> Path:
 
     out = tmp_path / "out"
     args = ["run", str(take), "--profile", str(tmp_path / "br.toml"), "--hardware", "cpu", "--out", str(out)]
-    for s in ("cut.lead_in=0", "cut.tail=0", *sets):  # frames are indexed on the edit: no held first picture, no fades
+    for s in (
+        "cut.lead_in=0",
+        "cut.tail=0",
+        "qa.min_lead_s=0",
+        "qa.min_tail_s=0",
+        *sets,
+    ):  # frames are indexed on the edit: no held first picture, no fades
         args += ["--set", s]
     assert main([*args, "--to", "render"]) == 0
     return out

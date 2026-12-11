@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$lib/components/ui/button';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { headline, fmtTime } from '../lib/runModel';
@@ -80,7 +81,7 @@
               <b>{cand.label}</b>
               {#if cand.score != null}<span class="score num"><i style="width:{Math.round(cand.score * 100)}%"></i>{Math.round(cand.score * 100)}</span>{/if}
               {#if cand.evidence}<small>{cand.evidence}</small>{/if}
-              <button class="btn sm" onclick={() => pick(c.id, cand)}>Pick this instead</button>
+              <Button variant="outline" size="sm" onclick={() => pick(c.id, cand)}>Pick this instead</Button>
             </div>
           {/each}
         </div>
@@ -95,8 +96,8 @@
             <p><Icon name="question" size={14} /> {u.question}</p>
             {#if u.default}<small>{u.assumption ? 'Assuming' : 'If you do not answer'}: {u.default}</small>{/if}
             <div class="opts">
-              {#each u.options as o (o)}<button class="btn sm" onclick={() => answer(u.id, o)}>{o}</button>{/each}
-              <button class="btn sm ghost" onclick={() => answer(u.id, null)}>Let the agent decide</button>
+              {#each u.options as o (o)}<Button variant="outline" size="sm" onclick={() => answer(u.id, o)}>{o}</Button>{/each}
+              <Button variant="ghost" size="sm" onclick={() => answer(u.id, null)}>Let the agent decide</Button>
             </div>
           </div>
         {/each}

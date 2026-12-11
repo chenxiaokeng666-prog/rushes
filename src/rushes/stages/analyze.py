@@ -41,6 +41,7 @@ from ..hardware import max_memory_gb, workers_for
 from ..media import fps_of, fps_rational, probe, video_stream
 from ..models import degraded
 from ..pipeline import Ctx, StageFailed, stage, tool_fingerprint
+from ..timeline import video_offset_s
 from ..util import jsave, log, run, vhash
 
 ROLES = ("main", "cam")
@@ -722,7 +723,6 @@ def analyze(ctx: Ctx) -> None:
     if reason:
         log(f"analyze: no face engine ({reason}); face tracks stay empty")
         ctx.state.setdefault("stages", {}).setdefault("analyze", {})["face_reason"] = reason
-    offsets = ing.get("offsets") or {}
     roles = [r for r in ROLES if ing.get(r)]
     fps = float(ctx.p("analyze.fps"))
     plan = {r: (_sample_count(Path(ing[r]), fps), bound is not None) for r in roles}
@@ -735,7 +735,8 @@ def analyze(ctx: Ctx) -> None:
     _, *ffmpeg_threads = split((1, 1, 1, 1), total=per_job)
     ffmpeg_threads = tuple(ffmpeg_threads)
     slots = threading.BoundedSemaphore(jobs)
-    keys = {role: _role_key(ctx, Path(ing[role]), float(offsets.get(role, 0.0) or 0.0), bound) for role in roles}
+    offsets = {role: video_offset_s(ing, role) for role in roles}
+    keys = {role: _role_key(ctx, Path(ing[role]), offsets[role], bound) for role in roles}
     results: dict[str, dict] = {}
     pending = []
     for role in roles:
@@ -766,7 +767,7 @@ def analyze(ctx: Ctx) -> None:
         for role in roles:  # stable order: shared face sessions and fallback state are coordinator-thread only
             if role in results:
                 continue
-            offset = float(offsets.get(role, 0.0) or 0.0)
+            offset = offsets[role]
             result = analyze_rush(ctx, prepared[role], role, offset, bound, reason, prog, refine_pool, slots, ffmpeg_threads)
             results[role] = result
             final_key = _role_key(ctx, Path(ing[role]), offset, bound)

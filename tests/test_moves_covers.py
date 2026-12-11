@@ -79,6 +79,63 @@ def test_covers_are_not_counted_in_the_move_budget_and_never_use_sfx_kinds():
     assert all(M.gates(p.doc())[0].values())
 
 
+def test_screen_cuts_alternate_zoom_without_resizing_the_camera_overlay():
+    pieces = make_pieces([3.0] * 8)
+    faces = [{"t": i / 2, "box": None} for i in range(60)]
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        faces,
+        FPS,
+        cfg(max_per_min=1, min_gap_s=60, cover_screen_cuts=True, transition_s=0.4),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.0] * len(pieces)),
+    )
+    assert all(c["exempt"] is None and c["coverage"] == "screen-zoom" for c in p.cuts)
+    assert not any("overlay_pop" in c for c in p.cuts)
+    assert [m["piece"] for m in p.moves if m.get("cover") == "screen-zoom"] == [1, 3, 5, 7]
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_screen_cuts_crossfade_for_the_layout_transition_when_no_zoom_fits():
+    pieces = make_pieces([3.0] * 4)
+    faces = [{"t": i / 2, "box": None} for i in range(40)]
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        faces,
+        FPS,
+        cfg(headroom=1.0, max_upscale=1.02, cover_screen_cuts=True, transition_s=0.4),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.0] * len(pieces)),
+    )
+    assert not p.moves
+    assert len(p.dissolves) == len(pieces) - 1
+    assert all(d["frames"] == 12 and d["f1"] - d["f0"] == 12 for d in p.dissolves)
+    assert all(c["exempt"] is None and c["coverage"] == "crossfade" for c in p.cuts)
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_screen_cut_safety_stays_on_when_decorative_moves_are_off():
+    pieces = make_pieces([3.0] * 4)
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        [],
+        FPS,
+        cfg(style="off", screen_main=True, cover_screen_cuts=True),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.9] * len(pieces)),
+    )
+    assert p.style == "off"
+    assert {m["kind"] for m in p.moves} == {"cut-cover"}
+    assert all(c["exempt"] is None for c in p.cuts)
+    assert all(M.gates(p.doc())[0].values())
+
+
 def test_a_cover_next_to_a_punch_in_falls_back_to_a_dissolve():
     pieces = make_pieces([3.0] * 4)
     boxes = [box(), box(0.03), box(0.06), box(0.09)]

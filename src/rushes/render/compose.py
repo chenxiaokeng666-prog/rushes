@@ -11,7 +11,7 @@ then the camera picture-in-picture, then the overlays bottom to top, each PTS-sh
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,6 +30,7 @@ from ..media import (
 )
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
+from ..timeline import TAIL_CLONE
 from ..util import filter_script_flag
 from . import ff
 from .camera import Seg, move_filter
@@ -45,6 +46,7 @@ class Source:
     path: str
     start: int
     frames: int
+    tail_clone: int = TAIL_CLONE
 
 
 @dataclass
@@ -72,7 +74,7 @@ class WindowSources:
     base_size: tuple[int, int] | None = None
     post: list[str] = field(default_factory=list)
     moves: list[Seg] = field(default_factory=list)  # camera moves on the base picture only (output frames)
-    dissolves: frozenset[int] = frozenset()  # output frames that start a piece the previous one dissolves into (cut covers)
+    dissolves: Mapping[int, int] | frozenset[int] = field(default_factory=dict)  # cut frame -> mixed frames on each side
 
     @property
     def col(self) -> Colour:
@@ -84,7 +86,7 @@ class WindowSources:
         for at, s in getattr(self, which) or []:
             a, b = max(f0, at), min(f1, at + s.frames)
             if b > a:
-                out.append(Source(s.path, s.start + (a - at), b - a))
+                out.append(Source(s.path, s.start + (a - at), b - a, s.tail_clone))
         return out
 
 
@@ -92,28 +94,37 @@ def _fan(src: str, names: list[str]) -> str:
     return f"{src}split={len(names)}" + "".join(f"[{x}]" for x in names) if len(names) > 1 else f"{src}null[{names[0]}]"
 
 
-def dissolve_pair(a: str, b: str, na: int, tag: str, nb: int = 2, keep: str = "both") -> tuple[list[str], str | None, str | None]:
-    """A morph-cut style dissolve across the join of two runs (``a`` ends, ``b`` starts, both ``[label]``): the last
-    frame of ``a`` and the first of ``b`` are mixed 2/3 + 1/3 and 1/3 + 2/3, so the join passes through two blended
-    frames and no frame is added or lost. ``keep`` is ``"a"`` or ``"b"`` when only one side is wanted (a window edge:
-    the other run is one neighbouring frame read only to be mixed in). Returns the graph lines and the new labels of
-    ``a`` and ``b`` (None for a side not kept)."""
+def dissolve_pair(
+    a: str,
+    b: str,
+    na: int,
+    tag: str,
+    nb: int = 2,
+    keep: str = "both",
+    mix: int = 1,
+) -> tuple[list[str], str | None, str | None]:
+    """Crossfade the last/first ``mix`` frames of two runs in place, adding or losing no frames."""
     n = tag
+    mix = max(1, min(int(mix), na, nb))
     use_a, use_b = keep in ("both", "a"), keep in ("both", "b")
-    head, tail = use_a and na > 1, use_b and nb > 1
-    last = [f"{n}al{i}" for i, u in enumerate((use_a, use_b)) if u]
-    first = [f"{n}bf{i}" for i, u in enumerate((use_a, use_b)) if u]
+    head, tail = use_a and na > mix, use_b and nb > mix
+    used = [u for u in (use_a, use_b) if u]
+    last = [f"{n}al{i}" for i in range(len(used))]
+    first = [f"{n}bf{i}" for i in range(len(used))]
     lines = [_fan(a, ([f"{n}ah"] if head else []) + [f"{n}al"]), _fan(b, [f"{n}bf"] + ([f"{n}bt"] if tail else []))]
     if head:
-        lines.append(f"[{n}ah]trim=end_frame={na - 1},setpts=PTS-STARTPTS[{n}head]")
-    lines.append(f"[{n}al]trim=start_frame={na - 1},setpts=PTS-STARTPTS,{_fan('', last).lstrip()}")
-    lines.append(f"[{n}bf]trim=end_frame=1,setpts=PTS-STARTPTS,{_fan('', first).lstrip()}")
+        lines.append(f"[{n}ah]trim=end_frame={na - mix},setpts=PTS-STARTPTS[{n}head]")
+    lines.append(f"[{n}al]trim=start_frame={na - mix},setpts=PTS-STARTPTS,{_fan('', last).lstrip()}")
+    lines.append(f"[{n}bf]trim=end_frame={mix},setpts=PTS-STARTPTS,{_fan('', first).lstrip()}")
     if tail:
-        lines.append(f"[{n}bt]trim=start_frame=1,setpts=PTS-STARTPTS[{n}tail]")
+        lines.append(f"[{n}bt]trim=start_frame={mix},setpts=PTS-STARTPTS[{n}tail]")
+    denominator = 2 * mix + 1
+    j = 0
     if use_a:
-        lines.append(f"[{n}al0][{n}bf0]blend=all_expr='A*0.66667+B*0.33333'[{n}m0]")
+        lines.append(f"[{n}al{j}][{n}bf{j}]blend=all_expr='A*({2 * mix + 1}-N)/{denominator}+B*N/{denominator}'[{n}m0]")
+        j += 1
     if use_b:
-        lines.append(f"[{n}al1][{n}bf1]blend=all_expr='A*0.33333+B*0.66667'[{n}m1]")
+        lines.append(f"[{n}al{j}][{n}bf{j}]blend=all_expr='A*({mix + 1}-N)/{denominator}+B*({mix}+N)/{denominator}'[{n}m1]")
     out_a = out_b = None
     if use_a:
         lines.append(f"[{n}head][{n}m0]concat=n=2:v=1:a=0[{n}A]" if head else f"[{n}m0]null[{n}A]")
@@ -125,7 +136,7 @@ def dissolve_pair(a: str, b: str, na: int, tag: str, nb: int = 2, keep: str = "b
 
 
 def apply_dissolves(
-    g: list[str], labels: list[str], frames: list[int], at: int, cuts: frozenset[int], tag: str,
+    g: list[str], labels: list[str], frames: list[int], at: int, cuts: Mapping[int, int] | frozenset[int], tag: str,
     drop_first: bool = False, drop_last: bool = False,
 ) -> list[str]:  # fmt: skip
     """Dissolve the joins of consecutive runs (output frame of each join in ``cuts``). ``drop_first`` / ``drop_last``:
@@ -137,7 +148,8 @@ def apply_dissolves(
         pos += frames[k]
         if pos in cuts:
             keep = "b" if drop_first and k == 0 else "a" if drop_last and k == last else "both"
-            lines, la, lb = dissolve_pair(labels[k], labels[k + 1], frames[k], f"{tag}d{k}_", frames[k + 1], keep)
+            mix = int(cuts[pos]) if isinstance(cuts, Mapping) else 1
+            lines, la, lb = dissolve_pair(labels[k], labels[k + 1], frames[k], f"{tag}d{k}_", frames[k + 1], keep, mix)
             g += lines
             labels[k] = la or labels[k]
             labels[k + 1] = lb or labels[k + 1]
@@ -156,14 +168,24 @@ def ass_filter(ass: Path, fontsdir: str | None) -> str:
     return f"ass='{_esc(ass)}'" + (f":fontsdir='{_esc(fontsdir)}'" if fontsdir else "")
 
 
-def run_chain(inp: str, start: int, frames: int, fps: float, out: str, colour: Colour | None = None) -> str:
+def run_chain(
+    inp: str,
+    start: int,
+    frames: int,
+    fps: float,
+    out: str,
+    colour: Colour | None = None,
+    *,
+    tail_clone: int = TAIL_CLONE,
+) -> str:
     """``[inp]`` -> exactly ``frames`` frames from index ``start`` of the CFR stream -> ``[out]`` (PTS from 0).
 
-    ``tpad`` clones the last frame (at most 2) so a run that ends on the file's last frame (rounding) is never short;
+    ``tpad`` clones the last frame through the caller's delay-aware tail allowance so a run that ends on or just past
+    the file's last frame is never short;
     ``colour`` tags the frames with the master's colour (and converts full range to limited)."""
     tag = f",{colour.tag()}" if colour else ""
     return (
-        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={min(frames, 2)},"
+        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={max(0, int(tail_clone))},"
         f"trim=start_pts={start}:end_pts={start + frames},setpts=PTS-STARTPTS{tag}[{out}]"
     )
 
@@ -190,12 +212,19 @@ def _eased(t0: float, d: float, kind: str) -> str:
     """Linear ``fade`` pieces, each enabled over its own stretch only, that together follow ``ease_knots``: outside
     its stretch a piece passes the frame through, so exactly one piece shapes the alpha at any time. The first fade-in
     piece also covers everything before the fade (transparent), the last fade-out piece everything after it."""
-    out = ""
     ks = ease_knots(t0, d, kind)
-    n = len(ks) - 1
-    for k, ((ta, va), (tb, vb)) in enumerate(zip(ks, ks[1:])):
+    spans = []
+    for (ta, va), (tb, vb) in zip(ks, ks[1:]):
         slope = abs(vb - va) / (tb - ta)
-        st = ta - (va if kind == "in" else 1 - va) / slope  # alpha = (t - st) / dd in, 1 - (t - st) / dd out
+        st = ta - (va if kind == "in" else 1 - va) / slope
+        spans.append((ta, va, tb, vb, slope, st))
+    if any(st < 0 for _ta, _va, _tb, _vb, _slope, st in spans):
+        # ffmpeg rejects a negative fade start. This happens only for a smooth fade at the very beginning of the
+        # timeline, whose later chord mathematically intercepts before zero; use one legal linear fade there.
+        return f",fade=t={kind}:st={t0:.6f}:d={d:.6f}:alpha=1"
+    out = ""
+    n = len(ks) - 1
+    for k, (ta, _va, tb, _vb, slope, st) in enumerate(spans):
         if kind == "in" and k == 0:
             en = f"lt(t,{tb:.6f})"
         elif kind == "out" and k == n - 1:
@@ -248,31 +277,41 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         return len(inputs) - 1
 
     def picture(which: str, per_run: str | Callable[[int, int], str]) -> str:
-        # a covered cut on a window edge: read the one neighbouring frame too, mix it in, and drop it again
-        lo = w.f0 - 1 if which == "base" and 0 < w.f0 and w.f0 in S.dissolves else w.f0
-        hi = w.f1 + 1 if which == "base" and w.f1 in S.dissolves else w.f1
+        # A window that intersects a crossfade reads the whole crossfade; it is trimmed back after the mix. This also
+        # makes a many-frame dissolve identical whether an overlay split put its cut on a window boundary or inside it.
+        lo, hi = w.f0, w.f1
+        if which == "base" and S.dissolves:
+            spans = S.dissolves.items() if isinstance(S.dissolves, Mapping) else ((f, 1) for f in S.dissolves)
+            spans = list(spans)
+            changed = True
+            while changed:
+                changed = False
+                for cut, side in spans:
+                    if int(cut) - int(side) < hi and lo < int(cut) + int(side):
+                        nlo, nhi = min(lo, int(cut) - int(side)), max(hi, int(cut) + int(side))
+                        changed = changed or (nlo, nhi) != (lo, hi)
+                        lo, hi = nlo, nhi
         runs = S.runs(which, lo, hi)
         if sum(r.frames for r in runs) != hi - lo:
             raise StageFailed(f"window {w.f0}-{w.f1}: the {which} runs cover {sum(r.frames for r in runs)} of {hi - lo} frames")
-        if (lo < w.f0 and runs[0].frames != 1) or (hi > w.f1 and runs[-1].frames != 1):
-            raise StageFailed(f"window {w.f0}-{w.f1}: a dissolve join is not on a run edge", kind="internal")
         labels, counts = [], []
         at = lo
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
-            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
+            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col, tail_clone=r.tail_clone))
             g.append(_labels(per_run(at, r.frames) if callable(per_run) else per_run, pfx))
             labels.append(f"[{pfx}out]")
             counts.append(r.frames)
             at += r.frames
         if which == "base" and S.dissolves:  # cut covers: the camera picture never dissolves
-            labels = apply_dissolves(g, labels, counts, lo, S.dissolves, "base", lo < w.f0, hi > w.f1)
+            labels = apply_dissolves(g, labels, counts, lo, S.dissolves, "base")
         joined = "".join(labels)
         if len(labels) > 1:
             g.append(f"{joined}concat=n={len(labels)}:v=1:a=0[{which}c]")
         else:
             g.append(f"{joined}null[{which}c]")
-        g.append(f"[{which}c]{output_pts(S.rate, w.f0)}[{which}]")
+        trim = f"trim=start_frame={w.f0 - lo}:end_frame={w.f1 - lo},setpts=PTS-STARTPTS," if (lo, hi) != (w.f0, w.f1) else ""
+        g.append(f"[{which}c]{trim}{output_pts(S.rate, w.f0)}[{which}]")
         return which
 
     pre = "".join("," + f for f in S.pre)
@@ -368,6 +407,70 @@ def concat_windows(parts: list[tuple[Path, int]], fps: float, dst: Path) -> None
     tmp.replace(dst)
 
 
+def soften_part_join(
+    a: Path,
+    na: int,
+    b: Path,
+    nb: int,
+    mix: int,
+    fps: float,
+    enc: EncoderChoice,
+    col: Colour,
+    dst_a: Path,
+    dst_b: Path,
+) -> int:
+    """Crossfade a butt join in place: each side keeps its frame count, and ``2 * mix`` frames share the dissolve."""
+    mix = max(1, min(int(mix), na, nb))
+    den = 2 * mix + 1
+    graphs = (
+        (
+            f"[0:v]split=2[h][t];[h]trim=end_frame={na - mix},setpts=PTS-STARTPTS[head];"
+            f"[t]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];"
+            f"[1:v]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];"
+            f"[at][bh]blend=all_expr='A*({2 * mix}-N)/{den}+B*(N+1)/{den}'[m];"
+            f"[head][m]concat=n=2:v=1:a=0[v]"
+            if na > mix
+            else f"[1:v]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];[0:v][bh]blend=all_expr='A*({2 * mix}-N)/{den}+B*(N+1)/{den}'[v]"
+        ),
+        (
+            f"[0:v]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];"
+            f"[1:v]split=2[h][t];[h]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];"
+            f"[t]trim=start_frame={mix},setpts=PTS-STARTPTS[tail];"
+            f"[at][bh]blend=all_expr='A*({mix}-N)/{den}+B*({mix + 1}+N)/{den}'[m];"
+            f"[m][tail]concat=n=2:v=1:a=0[v]"
+            if nb > mix
+            else f"[0:v]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];[at][1:v]blend=all_expr='A*({mix}-N)/{den}+B*({mix + 1}+N)/{den}'[v]"
+        ),
+    )
+    rate = fps_rational(fps)
+    for graph, dst, frames in zip(graphs, (dst_a, dst_b), (na, nb), strict=True):
+        graph = graph.rsplit("[v]", 1)[0] + "[joined];[joined]" + cfr_filter(fps)
+        graph += f",tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/({rate.numerator}/{rate.denominator})/TB[v]"
+        tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+        cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(a), "-i", str(b), "-filter_complex", graph, "-map", "[v]"]
+        cmd += [
+            "-an",
+            "-frames:v",
+            str(frames),
+            *enc.cargs,
+            *col.args(),
+            "-pix_fmt",
+            enc.pix_fmt or "yuv420p",
+            "-r",
+            f"{rate.numerator}/{rate.denominator}",
+            str(tmp),
+        ]
+        res = ff.ffmpeg(cmd)
+        if res.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"softening insert join {a.name}/{b.name} failed:\n{res.stderr[-1500:]}")
+        if count_frames(tmp) != frames:
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"softening insert join changed {dst.name}'s frame count", kind="gate_failed")
+        tmp.replace(dst)
+    return mix
+
+
 def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: Path) -> int:
     """An intro/outro clip as a lossless part like the windows: plan size (fit inside, padded), exact rate, the master's
     colour and pixel format. A YUV clip is converted from its own matrix (its tags, or the HD/SD convention when
@@ -381,14 +484,15 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
         own = output_colour(vs)  # tagged, or BT.709 for HD / BT.601 for SD when untagged (as the master decides)
         conv = f"in_color_matrix={own.matrix}:in_range={'pc' if own.src_range == 'pc' else 'tv'}:{conv}"
     vf = (
-        f"{cfr_filter(S.fps)},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{conv},"
+        f"{cfr_filter(S.fps)},trim=end_frame={planned},setpts=N/({S.rate})/TB,"
+        f"scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{conv},"
         f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{S.col.setparams()},"
         f"format={enc.pix_fmt or S.pix_fmt}"
     )
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-vf", vf, "-an", *enc.cargs, *S.col.args()]
-    cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", str(tmp)]
+    cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", "-frames:v", str(planned), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)

@@ -326,10 +326,14 @@ def ask_tiers(
     check: Callable[[Any], list[str]] | None = None,
     *,
     label: str = "llm",
+    prefer_hosted: bool = False,
+    retries: int = 1,
 ) -> TierAnswer:
     """Ask each tier in order for a proposal that passes ``schema`` and ``check`` (one repair round each); the first
     valid one wins. No tier, every tier down or every reply rejected: ``data`` is None and ``why`` says so."""
     ts, note = tiers(cfg)
+    if prefer_hosted:
+        ts.sort(key=lambda t: t.name != "hosted")
     attempts: list[dict] = []
     if not ts:
         return TierAnswer(None, None, f"no model tier ({note})", attempts)
@@ -344,7 +348,7 @@ def ask_tiers(
                 t.provider.cfg = {**t.provider.cfg, "model": model}
         model = t.provider.cfg.get("model") or None
         try:
-            data = ask_json(t.provider, system, user, schema, check)
+            data = ask_json(t.provider, system, user, schema, check, retries=retries)
         except LLMError as e:
             msg = str(e)[:300]
             attempts.append({"tier": t.name, "why": t.why, "ok": False, "error": msg, "url": t.url, "model": model})

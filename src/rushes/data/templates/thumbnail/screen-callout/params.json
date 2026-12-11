@@ -1,8 +1,9 @@
 {
   "name": "thumbnail/screen-callout",
   "kind": "thumbnail",
+  "concept": "screen-callout",
   "licence": "Apache-2.0",
-  "description": "The headline on top, a magnified card of the busiest part of the frame (never a face) and the speaker beside it.",
+  "description": "A presenter beside a 2-3x chrome-free screen crop, with a circle and arrow on its salient UI element.",
   "params": {
     "headline": {
       "type": "string",
@@ -18,31 +19,29 @@
   "layout": {
     "face": {
       "cx": 0.8,
-      "cy": 0.52,
-      "h": 0.4
+      "cy": 0.56,
+      "h": 0.46
     },
     "text": {
       "x": 0.04,
       "y": 0.05,
-      "w": 0.62,
-      "h": 0.3,
-      "max_size": 0.13,
+      "w": 0.55,
+      "h": 0.31,
+      "max_size": 0.15,
       "lines": 2,
       "align": "left",
       "valign": "top"
     },
-    "callout": {
-      "x": 0.05,
-      "y": 0.42,
-      "w": 0.5,
-      "zoom": 1.6
+    "marker": {
+      "radius": 0.085
     },
     "panel": {
       "side": "top",
       "from": 0.3,
       "to": 0.62
     },
-    "depth": "flat"
+    "depth": "flat",
+    "tuck": 0.25
   },
   "colors": {
     "text": "#ffffff",

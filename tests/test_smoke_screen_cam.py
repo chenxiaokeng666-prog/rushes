@@ -404,9 +404,18 @@ def test_smoke_screen_camera_whole_pipeline(tmp_path: Path, monkeypatch: pytest.
     cam = read_artifact(out / "work" / "camoverlay.json", "camoverlay")
     cam_overlays = read_artifact(out / "work" / "overlays" / "camoverlay.json", "overlays")["overlays"]
     cards = [o for o in cam_overlays if o.get("style") == "cutout"]
-    assert cam["style"] == "cutout" and cards
+    planned_cards = [o for o in cam["overlays"] if o.get("style") == "cutout"]
+    assert cam["style"] == "cutout" and cards and planned_cards
+    assert cam["consistent"] and not cam["geometry_changes"]
     assert {o["corner"] for o in cards} == {"bottom-left"}
+    assert len({tuple(o["overlay_px"][2:]) for o in planned_cards}) == 1
     assert all(not p.get("fallback") for p in cam["pieces"].values())
+    matte = read_artifact(out / "work" / "matte.json", "matte")
+    static = [p for p in matte["pieces"].values() if "camoverlay" in p["consumers"]]
+    assert matte["foreground"]["mode"] == "auto" and static
+    assert max(p["foreground_flicker"] for p in static) == 0.0
+    qa = read_artifact(out / "out" / "qa.json", "qa")
+    assert qa["gates"]["overlay_geometry_stable"] and qa["gates"]["overlay_alpha_stable"]
 
     captions = read_artifact(out / "work" / "captions.json", "captions")
     caption_overlays = read_artifact(out / "work" / "overlays" / "captions.json", "overlays")["overlays"]

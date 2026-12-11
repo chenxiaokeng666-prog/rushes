@@ -91,6 +91,11 @@ GATE_HELP: dict[str, GateHelp] = {
         "The delivered sound runs {audio_offset_ms} ms off the picture.",
         "Re-run the render (rushes run --from render); if it persists, check render.fps and ingest.sync.",
     ),
+    "lip_sync": GateHelp(
+        "The presenter's mouth reads {lip_sync_ms} ms against the voice; an in-sync face reads about "
+        "{lip_sync_target_ms} ms because the mouth naturally leads its sound.",
+        "Set {lip_sync_fix} in the profile, then re-run from ingest; inspect out/qa.json info.lip_sync first.",
+    ),
     "av_sync": GateHelp(
         "The sound and the picture of the master have different lengths (more than qa.av_sync_ms).",
         "Re-run from the cut (rushes run --from cut); if it persists, check render.fps.",
@@ -226,7 +231,45 @@ GATE_HELP: dict[str, GateHelp] = {
         "A jump cut keeps the same framing on both sides, so the cut shows as a jump.",
         "Keep moves.style on (subtle or energetic) so punch-ins alternate; check moves.max_upscale leaves room to zoom.",
     ),
+    "screen_readable": GateHelp(
+        "Text in screen-layout segments renders below about 1.2% of the frame height, so normal UI copy is hard to read.",
+        'Keep screen.reframe = "auto", raise screen.max_zoom, or use a higher-resolution screen capture; this gate is '
+        "a warning by default.",
+    ),
+    "no_os_chrome": GateHelp(
+        "A browser tab/address band, window title bar or OS taskbar is still visible in sampled screen-layout frames.",
+        'Keep screen.crop_chrome = true and screen.reframe = "auto", then re-run from moves; inspect work/screen.json '
+        "if the detected content rectangle is wrong.",
+    ),
     # ---- overlays
+    "captions_render": GateHelp(
+        "An emphasis card's text is too faint against its plate, or OCR of the rendered card reads different words.",
+        "Re-run from captions; raise contrast (qa.caption_min_contrast is the floor) or shorten the phrase; check the "
+        "card's text in work/captions.json.",
+    ),
+    "no_blank_frames": GateHelp(
+        "The master has a flat, empty frame (a blank or black picture) outside the edit's own fade-up and fade-down.",
+        "Check render.intro / render.outro and the sting slot (render.bumper_transition_s); re-run from render.",
+    ),
+    "soft_insert_edges": GateHelp(
+        "An intro, sting or outro joins with a hard picture jump where a dissolve was asked for.",
+        "Keep render.bumper_transition_s above 0 (0.3 s by default) and re-run from render.",
+    ),
+    "overlay_geometry_stable": GateHelp(
+        "The camera card changes size or corner too often, or moves without an eased transition.",
+        "Check work/camoverlay.json for the card's moves; keep camoverlay.corner fixed or raise camoverlay.morph_s, "
+        "then re-run from camoverlay.",
+    ),
+    "overlay_alpha_stable": GateHelp(
+        "The cut-out flickers or opens holes in the presenter's foreground (a microphone or arms drop out of the matte).",
+        "Check work/matte.json for the foreground hold; re-run from matte, or use the box card "
+        "(camoverlay.style = rounded) for this take.",
+    ),
+    "overlays_not_blank": GateHelp(
+        "A graphic shows an empty box (flat, edgeless) at its intro, middle or outro: the card appears before its content.",
+        "Hands-off trims the blank head or tail once and re-renders; if it stays blank, check the graphic's source in "
+        "work/overlays and raise qa.overlay_min_variance only if the design is intentionally flat.",
+    ),
     "overlay_captions": GateHelp(
         "An overlay covers a burned caption.",
         "Move the captions (captions.position) or the overlay (picture.pip_corner, camoverlay.style).",

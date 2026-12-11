@@ -42,6 +42,12 @@ audio = ""
 audio_track = "auto"
 sync = "xcorr"
 
+[rushes.main]
+video_delay_ms = "auto"
+
+[rushes.cam]
+video_delay_ms = "auto"
+
 [analyze]
 fps = 5
 width = 960
@@ -82,6 +88,8 @@ llm = true  # the model tier proposes when one exists (llm.provider = auto: a lo
 [chapters]
 strip = false
 strip_corner = "top-left"
+strip_screen_corner = "bottom-left"
+strip_duration = 3.5
 strip_style = "pill"
 
 [cut]
@@ -131,6 +139,7 @@ plugins = []
 
 [camoverlay]
 enabled = false
+consistent = true
 style = "rounded"
 corner = "auto"
 size = 0.22
@@ -142,6 +151,7 @@ min_dwell = 4.0
 hide_busy = 0.25
 morph_s = 0.35
 shadow = true
+keep_foreground = "auto"
 
 [audio]
 target_lufs = "platform"     # the first listed platform's loudness_reference_lufs (youtube: -14)
@@ -193,14 +203,19 @@ sfx_mute = []
 [matte]
 enabled = false
 engine = "matte/birefnet"
+stride = "auto"
 refine = "off"
 
 [matte.params]
 model = "auto"
+precision = "auto"
+cuda_algo = "exhaustive"
+trt = false
 temporal = 0.6
 
 [skin]
 enabled = false
+rushes = "auto"
 strength = 0.5
 redness = 0.7
 protect_beard = false
@@ -251,8 +266,14 @@ demo = ["here", "click", "you can see", "as you can see", "over here", "right he
 cta = ["subscribe", "thanks for watching", "thank you for watching", "let me know", "in the comments", "see you", "next video", "in the description", "hit the bell", "leave a comment"]
 visual = ["according to", "quote", "for example", "step one", "number one", "percent", "the chart", "the graph"]
 
+[screen]
+reframe = "auto"
+max_zoom = 2.5
+crop_chrome = true
+
 [moves]
 style = "subtle"
+cover_screen_cuts = true
 max_per_min = 0.0
 min_gap_s = 0.0
 min_salience = 0.0
@@ -321,6 +342,7 @@ fps = 0.0
 audio_bitrate = "384k"
 intro = ""
 outro = ""
+bumper_transition_s = 0.3
 export_timeline = true
 mezzanine = "ffv1"
 keep_mezzanine = false
@@ -332,9 +354,11 @@ max_black = 0.5
 max_freeze = 0.0
 av_sync_ms = 100.0
 max_pause = 1.2
+min_lead_s = 0.1
 min_tail_s = 0.3
+caption_min_contrast = 4.5
 contact_sheet = true
-warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is informational, not a gate)
+warn_only = ["pause_floor", "screen_readable"]  # readability warns; visible OS/browser chrome still fails
 min_crest = 9.0
 max_limiter_share = 0.05
 max_pause_floor = -55.0
@@ -344,6 +368,8 @@ max_boom = -6.0
 matte_stability = 0.010
 matte_min_area = 0.02
 overlay_margin = 0.02
+overlay_min_variance = 20.0
+overlay_min_edge_density = 0.004
 min_vmaf = 90.0
 
 [package]
@@ -363,8 +389,13 @@ height = 720
 text = "auto"
 max_words = 4
 engine = "auto"
-templates = ["thumbnail/split", "thumbnail/text-behind", "thumbnail/screen-callout"]
-face_range = [0.20, 0.55]
+presenter_source = "auto"
+templates = ["thumbnail/split", "thumbnail/screen-callout", "thumbnail/text-behind"]
+attempts = 6
+context_zoom = [2.0, 3.0]
+skin_finish = 0.18
+min_phash_distance = 10
+face_range = [0.40, 0.68]
 min_contrast = 4.5
 
 [shorts]

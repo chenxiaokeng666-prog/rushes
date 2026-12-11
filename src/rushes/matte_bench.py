@@ -23,6 +23,7 @@ time of the piece, and its fps is the number that matters. Output: the engine's 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tempfile
@@ -87,6 +88,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fps", type=float, default=None, help="conform rate (default: the rush's)")
     ap.add_argument("--path", choices=("local", "split", "remote"), default="local")
     ap.add_argument("--busy-cmd", default=None)
+    ap.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="extra engine param (JSON value or string), e.g. precision=fp16 or trt=true; repeatable",
+    )
     ap.add_argument("--scratch", type=Path, default=None, help="work folder (default: a temporary one, removed)")
     a = ap.parse_args(argv)
 
@@ -109,6 +117,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     fps = a.fps or _rate(video_stream(probe(a.rush)) or {})
     req = MatteReq(rush=a.rush.resolve(), f0=a.f0, f1=a.f0 + a.frames, fps=fps)
     params = {"model": a.model} if "model" in (eng.manifest.params_schema.get("properties") or {}) else {}
+    for kv in a.param:
+        k, _, v = kv.partition("=")
+        try:
+            params[k] = json.loads(v)
+        except ValueError:
+            params[k] = v
     logs: list[str] = []
 
     def log(s: str) -> None:

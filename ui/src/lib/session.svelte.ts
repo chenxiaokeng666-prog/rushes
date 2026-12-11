@@ -5,7 +5,7 @@ import { app } from './app.svelte';
 import { changesFrom, plainText, withChanges, type Change } from './changes';
 import { emptyRun, reduce, type RunView } from './runModel';
 import { agentReduce, emptyAgent, type AgentView } from './agentModel';
-import type { Edl, Feedback, Peaks, Run, RushesEvent, Source, Status, WordsOut } from './types';
+import type { Edl, Feedback, Peaks, Run, RushesEvent, Source, Status, Take, WordsOut } from './types';
 import { takeSources } from './sources';
 import { emptyFeedback, fromFeedback, toFeedback, type FeedbackState } from './reviewModel';
 import { ApiError } from './api';
@@ -32,6 +32,8 @@ export class Session {
   sources = $state<Source[]>([]);
   edl = $state<Edl | null>(null);
   peaks = $state<Peaks | null>(null);
+  /** The waveform: loading, drawn (`peaks`), `none` (the take has no audio), or unavailable on an older serve. */
+  peaksState = $state<'loading' | 'ready' | 'none' | 'unavailable'>('loading');
   active = $state<Run | null>(null);
   lastSecs = $state<Record<string, number>>({});
   loadError = $state<{ status: number; message: string; fix: string } | null>(null);
@@ -138,7 +140,7 @@ export class Session {
       }
       if (e.type === 'run_start') this.frames.reset(e.run);
       else if (e.type === 'frame') this.frames.onFrame(e);
-      if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'render', 'captions'].includes(e.stage))) ended = true;
+      if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'audio', 'render', 'captions'].includes(e.stage))) ended = true;
     }
     this.run = r;
     this.agent = a;
@@ -161,7 +163,16 @@ export class Session {
       c.peaks(this.take, this.profile, 1600),
       c.takes(),
     ]);
-    const knownTake = takes.status === 'fulfilled' ? takes.value.find((x) => x.take === this.take) : undefined;
+    let knownTake: Take | undefined = takes.status === 'fulfilled' ? takes.value.find((x) => x.take === this.take) : undefined;
+    // A take folder with no footage yet is not in the take list; a serve with new_take can still tell that it exists.
+    if (!knownTake && takes.status === 'fulfilled' && app.caps.new_take) {
+      try {
+        const f = await c.files(this.take);
+        knownTake = { take: this.take, path: f.path, videos: [], sources: [], profiles: [], runs: [] };
+      } catch {
+        knownTake = undefined;
+      }
+    }
     if (knownTake) this.sources = takeSources(knownTake);
     else if (takes.status === 'fulfilled') this.failLoad(new ApiError(404, null), `No take called ${this.take}`);
     if (status.status === 'fulfilled') {
@@ -177,7 +188,13 @@ export class Session {
     }
     if (words.status === 'fulfilled') this.words = words.value;
     if (edl.status === 'fulfilled') this.edl = edl.value;
-    if (peaks.status === 'fulfilled') this.peaks = peaks.value;
+    if (peaks.status === 'fulfilled') {
+      this.peaks = peaks.value;
+      this.peaksState = 'ready';
+    } else if (!this.peaks) {
+      const msg = peaks.reason instanceof ApiError ? (peaks.reason.envelope?.error?.message ?? '') : '';
+      this.peaksState = /no audio track/i.test(msg) ? 'none' : peaks.reason instanceof ApiError && peaks.reason.status === 404 ? 'unavailable' : 'loading';
+    }
     await this.refreshRun();
   }
 

@@ -11,8 +11,10 @@ import ipaddress
 import json
 import mimetypes
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -20,7 +22,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 
 import anyio
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, HTMLResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
@@ -29,7 +31,8 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..contract import RushesError, envelope
 from ..profiles import ProfileError
 from ..setkeys import is_safe_set_key
-from . import guard
+from . import guard, home, spec
+from . import media as media_mod
 from .guard import Refused, check_host, check_origin, confine, cookie_name, safe_name, token_ok
 from .runs import Runs
 from .tokens import TokenReader
@@ -57,6 +60,23 @@ TEXT_EXT = {
     ".toml",
 }
 MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a", ".mp3"}
+# a take's own files as the source routes serve them (by extension; mimetypes has no or odd types for some)
+SOURCE_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".mts": "video/mp2t",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+}
 STATUS = {"usage": 400, "bad_input": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
 DEFAULT_PROFILE = "talking-head"
 FOLLOW_POLL_S = 0.15
@@ -64,6 +84,11 @@ HEAVY_JOBS = 2
 WS_PER_TAKE = 8  # event sockets per take and profile
 WS_TOTAL = 32  # event sockets in all
 WS_MAX_LINE = 1 << 20  # a partial events line longer than this is dropped (a broken writer must not grow memory)
+UPLOAD_RESERVE = 1 << 30  # an upload must leave this much free on the take's disk (507 otherwise)
+UPLOADS = 2  # uploads at once per server (429 past that)
+UPLOAD_CHUNK = 1 << 20
+SAMPLE_TAKE = spec.SAMPLE_TAKE  # POST /api/takes/example copies the bundled sample take to <root>/sample-take
+RESERVED_TAKES = {"profiles", "example"}  # <root>/profiles holds root profiles; "example" is the sample route
 # The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
 # The UI's policy (ui/index.html carries the same one as a meta tag; tests/test_serve_csp.py keeps them equal), plus
 # frame-ancestors, which only a header can set. Event sockets are same-origin, so connect-src 'self' covers ws:.
@@ -113,6 +138,7 @@ class Config:
     ui_dir: Path | None = None
     profile_paths: tuple[str, ...] = ()
     runs: Runs | None = field(default=None)
+    upload_max: int = 64 * 1024**3  # bytes per uploaded file (413 past it)
 
 
 def _json(env: dict, status: int | None = None) -> Response:
@@ -131,6 +157,13 @@ def _err(command: str, kind: str, message: str, fix: str, status: int | None = N
 
 def _ok(command: str, data: object, status: int = 200) -> Response:
     return _json(envelope(command, True, data), status)  # type: ignore[arg-type]
+
+
+class _Answer(Exception):
+    """An error envelope with an HTTP status of its own (411, 413, 429, 507, a 400 / 409 from a write)."""
+
+    def __init__(self, status: int, kind: str, message: str, fix: str):
+        self.status, self.kind, self.message, self.fix = status, kind, message, fix
 
 
 class _NotFound(Exception):
@@ -290,6 +323,8 @@ def build_app(cfg: Config) -> Starlette:
                     return await fn(request)
                 except _NotFound as e:
                     return _err(command, e.kind, e.what if e.plain else f"not found: {e.what}", e.fix, 404)
+                except _Answer as e:
+                    return _err(command, e.kind, e.message, e.fix, e.status)
                 except RushesError as e:
                     return _json(envelope(command, False, {}, e))
                 except ProfileError as e:  # as `rushes` reports it (cli._as_error)
@@ -637,6 +672,17 @@ def build_app(cfg: Config) -> Starlette:
             raise _NotFound("out/qa.json", f"{rerun_cmd(take, prof)} --to qa")
         return _ok("serve qa", json.loads(p.read_text()))
 
+    def ingest_settings(prof: str) -> dict:
+        """The profile's [ingest] main / audio globs and audio_track, as a run of this server would read them (the
+        defaults when the profile does not load: the waveform is a preview, the run reports profile errors)."""
+        from ..profiles import load  # noqa: PLC0415
+
+        try:
+            sec = load(prof, profile_dirs(), None, None).section("ingest")
+        except Exception:  # noqa: BLE001
+            sec = {}
+        return {k: sec.get(k) for k in ("main", "audio", "audio_track")}
+
     @handle("serve data")
     async def data_ep(request: Request) -> Response:
         from . import media  # noqa: PLC0415
@@ -646,9 +692,13 @@ def build_app(cfg: Config) -> Starlette:
         _, run = run_dir(take, prof)
         if name == "peaks":
             n = _int(request.query_params.get("n"), 2000, 100, 20000, "n")
+
+            def fallback(n: int) -> dict:  # before any master or draft: the take's own audio
+                return media.source_peaks(root, take, prof, n, ingest_settings(prof))
+
             try:
                 async with heavy:
-                    doc = await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof))
+                    doc = await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof), fallback)
                 return _ok("serve data", doc)
             except media.NotThere as e:
                 raise _NotFound(e.message, e.fix, plain=True) from None
@@ -733,6 +783,45 @@ def build_app(cfg: Config) -> Starlette:
             raise _NotFound(e.message, e.fix, plain=True) from None
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    def source_name(request: Request) -> tuple[str, str]:
+        """The take and a source file name directly in it (a video or audio extension), else 404."""
+        take, name = request.path_params["take"], request.path_params["name"]
+        take_dir(take)
+        if not safe_name(name, spaces=True) or Path(name).suffix.lower() not in SOURCE_TYPES:
+            raise _NotFound(f"source {name!r}", "list the take's files with GET /api/takes/{take}/files")
+        return take, name
+
+    @handle("serve media")
+    async def source_ep(request: Request) -> Response:
+        take, name = source_name(request)
+        # one descriptor opened beneath the root without following a link (the take folder or the file): never _rushes
+        return _send_beneath(
+            root,
+            f"{take}/{name}",
+            (f"not found: source {name!r}", "list the take's files with GET /api/takes/{take}/files"),
+            {"Cache-Control": "private, no-store"},
+            SOURCE_TYPES[Path(name).suffix.lower()],
+        )
+
+    @handle("serve media")
+    async def source_poster_ep(request: Request) -> Response:
+        from . import media  # noqa: PLC0415
+
+        take, name = source_name(request)
+        raw = request.query_params.get("at")
+        at = None if raw in (None, "") else _float(raw, "at")
+        if home.is_link(root, take):
+            raise _NotFound(f"take {take!r}")
+        try:
+            async with heavy:
+                jpg = await anyio.to_thread.run_sync(media.poster, root, take, name, at)
+        except media.NotThere as e:
+            raise _NotFound(e.message, e.fix, plain=True) from None
+        headers = {"Cache-Control": "private, no-store"}
+        if request.method == "HEAD":  # the headers of the GET, no body (the poster is cached for the GET that follows)
+            return Response(None, media_type="image/jpeg", headers=headers | {"Content-Length": str(len(jpg))})
+        return Response(jpg, media_type="image/jpeg", headers=headers)
+
     # -------------------------------------------------------------------------------- events
 
     async def events_ws(ws: WebSocket) -> None:
@@ -774,6 +863,188 @@ def build_app(cfg: Config) -> Starlette:
                 pass
             tg.cancel_scope.cancel()
 
+    # -------------------------------------------------------------------------------- new project (home page)
+
+    @handle("profile list")
+    async def profiles_ep(request: Request) -> Response:
+        from ..profiles import list_profiles  # noqa: PLC0415
+
+        rows = await anyio.to_thread.run_sync(list_profiles, profile_dirs())  # the dirs a run of this server searches
+        return _ok("profile list", [{"name": n, "description": str(d or "")} for n, _p, d in rows if n != "base"])
+
+    def new_take_name(name: object) -> str:
+        if not home.new_name_ok(name):
+            raise RushesError(
+                "usage",
+                f"{name!r} is not a take folder name",
+                fix="letters, digits, spaces, '.', '_' and '-', starting with a letter or digit, up to 128 characters, "
+                "not ending in '.' or a space",
+            )
+        assert isinstance(name, str)
+        if name.lower() in RESERVED_TAKES:
+            raise RushesError("usage", f"{name!r} is a reserved name", fix="pick another name")
+        return name
+
+    @handle("serve take new")
+    async def take_new_ep(request: Request) -> Response:
+        body = await _small_body(request)
+        unknown = sorted(set(body) - {"name", "exist_ok"})
+        if unknown:
+            raise RushesError("usage", f"unknown field {unknown[0]!r}", fix='send {"name": "...", "exist_ok": false}')
+        name = new_take_name(body.get("name"))
+        exist_ok = body.get("exist_ok", False)
+        if not isinstance(exist_ok, bool):
+            raise RushesError("usage", "exist_ok must be true or false", fix='send "exist_ok": true or false')
+        try:
+            path = confine(root, name)
+        except Refused:
+            raise RushesError("usage", f"{name!r} is not a take folder name", fix="pick another name") from None
+        if home.is_link(root, name):
+            raise RushesError("usage", f"{name!r} is a link", fix="pick another name")
+        taken = RushesError(
+            "locked", f"{name!r} already exists", fix='pick another name, or send "exist_ok": true to use the existing folder'
+        )
+        try:
+            created = await anyio.to_thread.run_sync(home.mkdir_beneath, root, name)
+        except home.Exists:
+            raise taken from None
+        if not created and not exist_ok:
+            raise taken
+        return _ok("serve take new", {"take": name, "path": str(path), "created": created}, 201 if created else 200)
+
+    def open_take(take: str) -> home.Folder:
+        """The take folder held open without following a link: 404 for a link (even one inside the root)."""
+        take_dir(take)
+        try:
+            return home.Folder(root, take)
+        except Refused:
+            raise _NotFound(f"take {take!r}") from None
+
+    @handle("serve take files")
+    async def take_files_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        t = take_dir(take)
+        with open_take(take):  # a link to a folder (inside the root or not) is not listed
+            pass
+        files, other = [], 0
+        for name, st in await anyio.to_thread.run_sync(guard.files_beneath, root, take):
+            if not safe_name(name, spaces=True):
+                continue  # hidden (.x.part uploads), odd names: never listed or counted
+            ext = Path(name).suffix.lower()
+            if ext in VIDEO_EXT | AUDIO_EXT:
+                kind = "video" if ext in VIDEO_EXT else "audio"
+                files.append({"name": name, "size": st.st_size, "mtime": round(st.st_mtime, 3), "kind": kind})
+            else:
+                other += 1
+        return _ok("serve take files", {"take": take, "path": str(t), "files": files, "other": other})
+
+    uploading = [0]
+    reserved: dict[int, int] = {}  # device -> bytes promised to the uploads running on it (their Content-Length)
+    admit = threading.Lock()  # check and add happen with no await between: two uploads never see the same free space
+
+    @handle("serve upload")
+    async def upload_ep(request: Request) -> Response:
+        take, name = request.path_params["take"], request.path_params["name"]
+        if not home.new_name_ok(name) or Path(name).suffix.lower() not in VIDEO_EXT | AUDIO_EXT:
+            raise RushesError(
+                "usage",
+                f"{name!r} is not a video or audio file name",
+                fix=f"a plain file name ending in one of {' '.join(sorted(VIDEO_EXT | AUDIO_EXT))}",
+            )
+        n = request.headers.get("content-length")
+        if n is None or not n.isascii() or not n.isdigit():
+            raise _Answer(411, "usage", "an upload needs a Content-Length", "send the file as the body with its length")
+        length = int(n)
+        if length > cfg.upload_max:
+            raise _Answer(
+                413, "usage", f"{name} is too large (over {cfg.upload_max} bytes)", "copy it into the take folder instead"
+            )
+        if uploading[0] >= UPLOADS:
+            raise _Answer(429, "usage", "another upload is running", "wait for it to finish, then send this file again")
+        uploading[0] += 1
+        try:
+            with open_take(take) as folder:
+                if folder.lexists(name):
+                    raise RushesError(
+                        "locked", f"{name} is already in {take}", fix="rename the file, or remove the one in the take folder"
+                    )
+                free = (await anyio.to_thread.run_sync(shutil.disk_usage, folder.path)).free
+                dev = os.stat(folder.path).st_dev
+                with admit:
+                    if free - reserved.get(dev, 0) - length < UPLOAD_RESERVE:
+                        raise _Answer(
+                            507, "usage", f"not enough free disk space for {name}", "free some space on the take's disk"
+                        )
+                    reserved[dev] = reserved.get(dev, 0) + length
+                try:
+                    temp, fd = await anyio.to_thread.run_sync(folder.create_temp, name)
+                    try:
+                        got = 0
+                        try:
+                            try:
+                                async for chunk in request.stream():
+                                    got += len(chunk)
+                                    if got > length:
+                                        raise _Answer(
+                                            400, "usage", "the body is longer than its Content-Length", "send the file as it is"
+                                        )
+                                    if chunk:
+                                        await anyio.to_thread.run_sync(home.write_all, fd, chunk)
+                            except ClientDisconnect:
+                                pass  # ends short: answered below (the client is gone)
+                            if got != length:
+                                raise _Answer(
+                                    400, "usage", f"the upload ended after {got} of {length} bytes", "send the file again"
+                                )
+                            await anyio.to_thread.run_sync(os.fsync, fd)
+                        finally:
+                            os.close(fd)
+                    except BaseException:
+                        folder.remove(temp)
+                        raise
+                    try:
+                        await anyio.to_thread.run_sync(folder.publish, temp, name)  # removes the temp in every case
+                    except home.Exists:
+                        raise RushesError(
+                            "locked", f"{name} is already in {take}", fix="rename the file, or remove the one in the take folder"
+                        ) from None
+                finally:
+                    with admit:
+                        reserved[dev] -= length
+        finally:
+            uploading[0] -= 1
+        return _ok("serve upload", {"take": take, "file": name, "size": got}, 201)
+
+    @handle("serve example")
+    async def example_ep(request: Request) -> Response:
+        body = await _small_body(request)
+        if body:
+            raise RushesError("usage", f"unknown field {sorted(body)[0]!r}", fix="send {}")
+        src = spec.example_source()
+        if not (src / "take.mp4").is_file():
+            raise NotImplementedError("the bundled sample take is not in this install")
+        if home.is_link(root, SAMPLE_TAKE):
+            raise RushesError("locked", f"{SAMPLE_TAKE} is a link", fix=f"remove {root / SAMPLE_TAKE} and try again")
+
+        def copy() -> bool:
+            home.mkdir_beneath(root, SAMPLE_TAKE)
+            with home.Folder(root, SAMPLE_TAKE) as folder:
+                if folder.regular("take.mp4"):
+                    return False  # already there: nothing copied
+                for name in ("take.mp4", "transcript.json", "MANIFEST.md"):
+                    if (src / name).is_file() and not folder.lexists(name):
+                        home.copy_new(folder, src / name, name)
+                return True
+
+        try:
+            created = await anyio.to_thread.run_sync(copy)
+        except (home.Exists, Refused):
+            raise RushesError(
+                "locked", f"{SAMPLE_TAKE} exists and is not a folder", fix=f"remove {root / SAMPLE_TAKE} and try again"
+            ) from None
+        data = {"take": SAMPLE_TAKE, "path": str(root / SAMPLE_TAKE), "created": created}
+        return _ok("serve example", data, 201 if created else 200)
+
     # -------------------------------------------------------------------------------- UI
 
     async def placeholder(request: Request) -> Response:
@@ -784,7 +1055,12 @@ def build_app(cfg: Config) -> Starlette:
         Route("/api/profile/questions", profile_questions_ep),
         Route("/api/profile/draft", profile_draft_ep, methods=["POST"]),
         Route("/api/profile/save", profile_save_ep, methods=["POST"]),
-        Route("/api/takes", takes_ep),
+        Route("/api/takes", takes_ep, methods=["GET"]),
+        Route("/api/takes", take_new_ep, methods=["POST"]),
+        Route("/api/takes/example", example_ep, methods=["POST"]),
+        Route("/api/profiles", profiles_ep),
+        Route("/api/takes/{take}/files", take_files_ep),
+        Route("/api/takes/{take}/upload/{name}", upload_ep, methods=["PUT"]),
         Route("/api/takes/{take}/status", status_ep),
         Route("/api/takes/{take}/run", run_ep, methods=["POST"]),
         Route("/api/takes/{take}/rerun", rerun_ep, methods=["POST"]),
@@ -805,6 +1081,9 @@ def build_app(cfg: Config) -> Starlette:
         Route("/api/takes/{take}/qa", qa_ep),
         Route("/api/takes/{take}/open", open_ep, methods=["POST"]),
         Route("/api/takes/{take}/data/{name}", data_ep),
+        # before /media/{take}/{profile}/...: "source" in the profile place is the take's own files
+        Route("/media/{take}/source/{name}", source_ep, methods=["GET", "HEAD"]),
+        Route("/media/{take}/source/{name}/poster.jpg", source_poster_ep, methods=["GET", "HEAD"]),
         Route("/media/{take}/{profile}/master", master_ep),
         Route("/media/{take}/{profile}/draft", draft_ep),
         Route("/media/{take}/{profile}/preview/{path:path}", preview_ep),
@@ -1081,31 +1360,34 @@ def _takes(root: Path, runs: Runs) -> list[dict]:
     return out
 
 
-_PROBES: dict[tuple, dict] = {}  # (path, size, mtime) -> probe summary: listing many takes stays cheap
+_PROBES = media_mod._LRU(2048)  # (path, size, mtime) -> probe summary: listing many takes stays cheap, memory bounded
 
 
 def _probe(p: Path) -> dict:
     st = p.stat()
     key = (str(p), st.st_size, st.st_mtime_ns)
-    if key not in _PROBES:
-        from ..media import audio_streams, fps_of, probe, video_stream  # noqa: PLC0415
+    if (hit := _PROBES.get(key)) is not None:
+        return hit
+    from ..media import audio_streams, fps_of, video_stream  # noqa: PLC0415
 
-        try:
-            pr = probe(p)
-            vs = video_stream(pr)
-            info = {
-                "duration": round(float(pr.get("format", {}).get("duration") or 0), 3) or None,
-                "audio": len(audio_streams(pr)),
-            }
-            info |= (
-                {"width": vs.get("width"), "height": vs.get("height"), "fps": round(fps_of(vs), 3)}
-                if vs
-                else {"width": None, "height": None, "fps": None}
-            )
-        except Exception:  # noqa: BLE001 (an unreadable file is listed without its numbers)
-            info = {"duration": None, "width": None, "height": None, "fps": None, "audio": None}
-        _PROBES[key] = info
-    return _PROBES[key]
+    try:
+        pr = media_mod.probe_file(p)  # ffprobe with a timeout, capped output, at most a few at once
+        vs = video_stream(pr)
+        info = {
+            "duration": round(float(pr.get("format", {}).get("duration") or 0), 3) or None,
+            "audio": len(audio_streams(pr)),
+        }
+        info |= (
+            {"width": vs.get("width"), "height": vs.get("height"), "fps": round(fps_of(vs), 3)}
+            if vs
+            else {"width": None, "height": None, "fps": None}
+        )
+    except RushesError:  # too slow: listed without its numbers this time, tried again next time
+        return {"duration": None, "width": None, "height": None, "fps": None, "audio": None}
+    except Exception:  # noqa: BLE001 (an unreadable file is listed without its numbers)
+        info = {"duration": None, "width": None, "height": None, "fps": None, "audio": None}
+    _PROBES.put(key, info)
+    return info
 
 
 def guess_role(name: str, is_video: bool) -> str | None:
@@ -1122,6 +1404,7 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
     main). Numbers from ffprobe, cached per file."""
     roles: dict[str, str] = {}
     offsets: dict = {}
+    video_delays: dict = {}
     if ingest is not None:
         try:
             ing = json.loads(ingest.read_text())
@@ -1129,6 +1412,7 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
                 if ing.get(key):
                     roles[Path(ing[key]).name] = role
             offsets = ing.get("offsets") or {}
+            video_delays = ing.get("video_delays") or {}
         except ValueError:
             pass
     vids = [p for p in media if p.suffix.lower() in VIDEO_EXT]
@@ -1143,6 +1427,10 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
         row |= _probe(p)
         if role in offsets:
             row["offset"] = offsets[role]
+        if role in video_delays:
+            delay = video_delays[role] or {}
+            row["video_delay_ms"] = delay.get("video_delay_ms", 0)
+            row["video_delay_source"] = delay.get("source", "none")
         out.append(row)
     return out
 
@@ -1169,10 +1457,11 @@ def _state(od: Path) -> str:
     return "done" if (f := _inside(od, "out/master.mp4")) and f.is_file() else "partial"
 
 
-async def _bounded_body(request: Request, limit: int, what: str) -> bytes:
+async def _bounded_body(request: Request, limit: int, what: str, status: int = 400) -> bytes:
     """The request body, refused as soon as it is known to pass ``limit`` bytes (Content-Length, or while it streams):
-    never buffered past ``limit + 1``."""
-    too_big = RushesError("usage", f"{what} is too large (over {limit} bytes)", fix="send ids, votes and short notes only")
+    never buffered past ``limit + 1``. ``status`` 413 answers with that status instead of 400."""
+    msg, fix = f"{what} is too large (over {limit} bytes)", "send ids, votes and short notes only"
+    too_big: Exception = _Answer(413, "usage", msg, fix) if status == 413 else RushesError("usage", msg, fix=fix)
     n = request.headers.get("content-length")
     if n is not None and (not n.isdigit() or int(n) > limit):
         raise too_big
@@ -1186,6 +1475,14 @@ async def _bounded_body(request: Request, limit: int, what: str) -> bytes:
 
 async def _body(request: Request) -> dict:
     return _parse(await request.body())
+
+
+SMALL_BODY = 64 << 10  # a JSON body of the new-project endpoints: names and flags only
+
+
+async def _small_body(request: Request) -> dict:
+    """``_body`` for the endpoints that take a few short fields: 413 past SMALL_BODY bytes, never read whole."""
+    return _parse(await _bounded_body(request, SMALL_BODY, "the request body", 413))
 
 
 def _parse(raw: bytes) -> dict:

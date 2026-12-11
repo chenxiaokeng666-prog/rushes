@@ -82,6 +82,7 @@
               "push-in",
               "punch-in",
               "ken-burns",
+              "screen-reframe",
               "cut-cover"
             ]
           },
@@ -177,9 +178,10 @@
           },
           "cover": {
             "enum": [
-              "static"
+              "static",
+              "screen-zoom"
             ],
-            "description": "A cut cover (kind cut-cover): a static reframe of the piece after a jump cut where the face visibly jumps; never animated, outside max_per_min and min_gap_s."
+            "description": "A cut cover (kind cut-cover): a static reframe after a visible jump or a subtle screen zoom; never animated, outside max_per_min and min_gap_s."
           },
           "jump_px": {
             "type": "number",
@@ -218,6 +220,20 @@
             ],
             "description": "The cut is covered by a short dissolve (render mixes the frames around it) instead of a framing change."
           },
+          "screen": {
+            "type": "boolean",
+            "description": "Both pieces around this cut are screen segments."
+          },
+          "coverage": {
+            "enum": [
+              "framing-change",
+              "dissolve",
+              "screen-zoom",
+              "screen-reframe",
+              "crossfade"
+            ],
+            "description": "The visible treatment that prevents this cut from being bare."
+          },
           "jump_px": {
             "type": "number",
             "description": "How far the face jumps across this cut, px at 1080p (cuts with a face on both sides); qa fails a cut that says 'no visible jump' with 6 px or more."
@@ -246,6 +262,12 @@
       "minimum": 0,
       "maximum": 1,
       "description": "Least salience (plus delivery lift) a sentence needed to get a move."
+    },
+    "screen_max_zoom": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 4,
+      "description": "Absolute zoom cap used by automatic screen reframing."
     },
     "dissolves": {
       "type": "array",

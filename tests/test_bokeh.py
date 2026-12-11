@@ -694,10 +694,63 @@ def test_bokeh_skips_pieces_without_face_or_matte(ctx_factory, tmp_path):
     assert np.array_equal(y_out, _yuv(retouched, 1, start=18)[0][0])
 
     ctx2, _ = _ctx(ctx_factory, main, 1.0, [(0.0, 0.4)], matte=False)
+    ctx2.w("mezz.json").unlink(missing_ok=True)
     assert run_stage(ctx2, load_stages()["bokeh"])
     doc2 = read_artifact(ctx2.w("bokeh.json"), "bokeh")
-    assert "matte" in doc2["pieces"]["0000"]["skipped"]
-    assert read_artifact(ctx2.w("mezz.json"), "mezz")["pieces"]["0000"]["skipped"]
+    assert "needs matte" in doc2["reason"] and "matte" in doc2["pieces"]["0000"]["skipped"]
+    man2 = read_artifact(ctx2.w("mezz.json"), "mezz") if ctx2.w("mezz.json").exists() else None
+    assert man2 is None or man2["writer"] != "bokeh"  # without a matte bokeh never owns the mezzanine
+
+
+@ffmpeg_only
+def test_screen_camera_bokeh_only_feeds_full_frame_face_spans(ctx_factory, tmp_path):
+    """The camera card keeps its unblurred skin source; only layout's full-frame body consumes camera bokeh."""
+    from rushes.stages.bokeh import output_ranges
+
+    main = _clip(tmp_path / "screen.mkv", 24)
+    cam = _clip(tmp_path / "cam.mkv", 24)
+    ctx, edl = _ctx(
+        ctx_factory,
+        main,
+        0.8,
+        [(0.0, 0.3), (0.4, 0.7)],
+        **{"render.width": W, "render.height": H},
+    )
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    ing["cam"] = str(cam)
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    analysis = read_artifact(ctx.w("analysis.json"), "analysis")
+    analysis["rushes"]["cam"] = analysis["rushes"]["main"] | {"rush": cam.name}
+    write_artifact(ctx.w("analysis.json"), "analysis", analysis)
+    matte = read_artifact(ctx.w("matte.json"), "matte")
+    matte |= {"rush": cam.name, "role": "cam"}
+    write_artifact(ctx.w("matte.json"), "matte", matte)
+    p0 = from_dicts(edl["pieces"], FPS)[0]
+    face = ctx.w("layout") / "face-0000.mkv"
+    appearance = {
+        "id": "layout:test",
+        "key": [0],
+        "f0": p0.f0,
+        "f1": p0.f1,
+        "out0": p0.out0,
+        "out1": p0.out1,
+        "src": p0.src0,
+        "reason": "test",
+        "body": [p0.f0, p0.f1],
+        "clip": str(face),
+    }
+    layout = {"reason": None, "timeline": [], "appearances": [appearance], "crop": [0, 0, W, H]}
+    write_artifact(ctx.w("layout.json"), "layout", layout)
+
+    assert output_ranges(ctx) == [(p0.f0, p0.f1)]
+    assert run_stage(ctx, load_stages()["bokeh"])
+    doc = read_artifact(ctx.w("bokeh.json"), "bokeh")
+    assert doc["role"] == "cam" and doc["ranges"] == [[p0.f0, p0.f1]]
+    assert "skipped" not in doc["pieces"]["0000"]
+    assert "not full frame" in doc["pieces"]["0001"]["skipped"]
+    assert face.exists() and count_frames(face) == p0.frames
+    man = read_artifact(ctx.w("mezz.json"), "mezz")
+    assert all("skipped" in p for p in man["pieces"].values())  # the main screen is never replaced by camera bokeh
 
 
 def test_bokeh_gates_fail_on_a_bad_piece():
@@ -781,13 +834,12 @@ def test_grain_sigma_ignores_fine_background_texture():
     assert 1.6 < grain_sigma(a, alpha, prev=b) < 2.5
 
 
-def test_cam_rush_matte_reason_says_the_camera_stays_unblurred():
-    """In a screen + camera take the matte is of the camera rush; bokeh works on the main picture only and nothing
-    blurs the camera overlay, so the reason must not claim the overlay blurs its own background."""
+def test_matte_reason_follows_the_presenter_role():
     from rushes.stages.bokeh import _matte_reason
 
-    why = _matte_reason({"role": "cam", "reason": None, "pieces": {}})
-    assert "blurs its own" not in why and "not blurred" in why
+    assert _matte_reason({"role": "cam", "reason": None, "pieces": {}}, "cam") is None
+    why = _matte_reason({"role": "main", "reason": None, "pieces": {}}, "cam")
+    assert "needs matte" in why and "cam" in why
 
 
 def test_clean_plate_raises_no_warning_and_touches_no_warning_filters(monkeypatch):

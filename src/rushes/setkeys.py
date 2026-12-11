@@ -20,13 +20,17 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # ingest role/stream choices (the boolean changes no path; audio_track selects an existing stream, never a path)
         "ingest.cam_as_main_when_alone",
         "ingest.audio_track",
+        "rushes.main.video_delay_ms",
+        "rushes.cam.video_delay_ms",
         # chapters
         "plan.chapters",
         "plan.chapter_every",
         "plan.chapter_min_gap",
         "plan.min_chapters",
         "chapters.strip",
+        "chapters.strip_duration",
         "chapters.strip_corner",
+        "chapters.strip_screen_corner",
         "chapters.strip_style",
         # cut
         "cut.engine",
@@ -97,6 +101,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # matte, skin, bokeh
         "matte.enabled",
         "skin.enabled",
+        "skin.rushes",
         "skin.strength",
         "skin.redness",
         "skin.protect_beard",
@@ -105,6 +110,10 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "bokeh.keep_sharp",
         "bokeh.grain",
         "bokeh.face_sharpen",
+        # automatic screen framing
+        "screen.reframe",
+        "screen.max_zoom",
+        "screen.crop_chrome",
         # camera moves on the base picture
         "moves.style",
         "moves.max_per_min",
@@ -185,6 +194,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "render.width",
         "render.height",
         "render.fps",
+        "render.bumper_transition_s",
         "render.export_timeline",
         "render.mezzanine",
         "render.keep_mezzanine",

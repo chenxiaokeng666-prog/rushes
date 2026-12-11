@@ -9,13 +9,14 @@ CPU fallback. The master has exactly ``sum(f1 - f0) = round(runtime * fps)`` fra
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
 from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
-from ..timeline import Piece
+from ..timeline import TAIL_CLONE, Piece
 from ..util import filter_script_flag, log
 from . import ff
 from .camera import Seg, move_filter
@@ -35,14 +36,15 @@ def cut_chain(
     out: str,
     prefix: str,
     colour: Colour | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
+    tail_clone: int = TAIL_CLONE,
 ) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
     k = len(runs)
     g = [f"[{inp}]split={k}" + "".join(f"[{prefix}s{i}]" for i in range(k))] if k > 1 else [f"[{inp}]null[{prefix}s0]"]
     for i, (a, n) in enumerate(runs):
-        g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
+        g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour, tail_clone=tail_clone))
     labels = [f"[{prefix}p{i}]" for i in range(k)]
     if dissolves:  # cut covers: the joins at these output frames pass through two blended frames
         labels = apply_dissolves(g, labels, [n for _a, n in runs], 0, dissolves, prefix)
@@ -65,9 +67,11 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
     fades: list[str] | None = None,
     start_pad_frames: int = 0,
+    main_tail_clone: int = TAIL_CLONE,
+    cam_tail_clone: int = TAIL_CLONE,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
     main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
@@ -77,7 +81,7 @@ def video_graph(
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
     g = [
-        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves),
+        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves, main_tail_clone),
         "[cut]null" + "".join("," + x for x in [*plan["pre"], *([mv] if mv else [])]) + "[in]",
         fit_chain(plan["fit"], W, H),
     ]
@@ -88,7 +92,7 @@ def video_graph(
         m = int(W * pp["margin"])
         x = {"bottom-right": f"W-w-{m}", "bottom-left": f"{m}", "top-right": f"W-w-{m}", "top-left": f"{m}"}[pp["corner"]]
         y = {"bottom-right": f"H-h-{m}", "bottom-left": f"H-h-{m}", "top-right": f"{m}", "top-left": f"{m}"}[pp["corner"]]
-        g.append(cut_chain("1:v", piece_starts(pieces, fps, pp["offset"]), fps, "camcut", "c", colour))
+        g.append(cut_chain("1:v", piece_starts(pieces, fps, pp["offset"]), fps, "camcut", "c", colour, tail_clone=cam_tail_clone))
         g.append(f"[camcut]scale={cw}:-2:flags=lanczos[cam]")
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"

@@ -176,8 +176,17 @@ def engine_fingerprint(m: Manifest, backend: str) -> str:
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
 
+# Engine material that changes speed, not the result: recorded with the stage's engines for diagnostics but never part
+# of a fingerprint. The inference batch moves BiRefNet's alpha by at most about one 8-bit code between widths (CUDA
+# kernels differ per batch shape), and a remote worker may lower it at run time for free GPU memory; the cache treats
+# every width as the same result (review 12-10). Precision, model and stride stay in the key.
+PERFORMANCE_MATERIAL = frozenset({"inference_batch", "inference_batch_limit", "frame_budget"})
+DIAGNOSTIC_KEYS = frozenset({"worker_inference_batches"})  # `run_diagnostics` keys of a stage's engine record
+
+
 def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] | None = None, req: Any = None) -> dict[str, Any]:
-    """Deterministic, backend-specific engine choices outside profile params (for example an inference batch size)."""
+    """Deterministic, backend-specific engine choices outside profile params (precision; an inference batch size is
+    carried too, but `PERFORMANCE_MATERIAL` keeps it out of fingerprints)."""
     get = getattr(engine, "cache_material", None)
     material = get(backend) if callable(get) else {}
     if not isinstance(material, dict):
@@ -189,6 +198,12 @@ def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] |
             raise TypeError("engine request_cache_material must return a dict")
         if specific:
             material = specific
+    request_material = getattr(req, "engine_cache_material", None)
+    if req is not None and callable(request_material):
+        specific = request_material()
+        if not isinstance(specific, dict):
+            raise TypeError("request engine_cache_material must return a dict")
+        material = {**material, **specific}
     json.dumps(material, sort_keys=True)
     return material
 
@@ -214,6 +229,8 @@ class EngineCtx:
     utilization: Callable[[str, dict], None] | None = None  # remote worker samples, when the protocol reports them
     infer_lock: Any = None  # a worker's GPU inference gate; local engines leave it unset
     cancelled: Callable[[], bool] = lambda: False  # a remote job's lease/cancel flag
+    warn: Callable[[str], None] | None = None  # a warning for the run's events (a worker relays it to the client)
+    diagnostics: Callable[[dict], None] | None = None  # what actually ran (a worker relays it for the stage record)
     cache_material: dict[str, Any] = field(default_factory=dict)  # request-specific choices fixed before execution
 
 
@@ -484,6 +501,7 @@ class BoundEngine:
         base = engine_fingerprint(self.manifest, b)
         params = self.params(ctx, b, record=False) if ctx is not None else None
         material = engine_cache_material(self.engine, b, params=params, req=req)
+        material = {k: v for k, v in material.items() if k not in PERFORMANCE_MATERIAL}
         if not material:
             return base
         blob = {"engine": base, "material": material}
@@ -513,8 +531,15 @@ class BoundEngine:
         material = engine_cache_material(self.engine, backend, params=params, req=req)
         if material:
             entry["cache_material"] = material
-        if entry not in used:
-            used.append(entry)
+        diag = getattr(self.engine, "run_diagnostics", None)
+        found = diag() if callable(diag) else {}  # what actually ran (a worker's batch widths): never in a key
+        found = found if isinstance(found, dict) else {}
+        extra = set(found) | DIAGNOSTIC_KEYS
+        same = [e for e in used if {k: v for k, v in e.items() if k not in extra} == entry]
+        if same:
+            same[0].update(found)
+        else:
+            used.append({**entry, **found})
         ctx.events.device(device_label(self.engine, backend), engine=m.id)
 
     def run(self, req: Any, ctx: Ctx) -> Any:

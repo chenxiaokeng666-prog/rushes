@@ -17,7 +17,7 @@
 #   used_by: the Rushes stage that calls it.
 
 schema_version: 1
-as_of: '2026-12-08'
+as_of: '2026-12-10'
 components:
 - id: ffmpeg
   stage: foundation
@@ -596,6 +596,27 @@ components:
   - cpu
   - apple
   notes: Face landmarks + blendshapes for skin masks, expression picking and reframing.
+- id: onnxconverter-common
+  stage: picture
+  name: ONNX Converter Common
+  repo: https://github.com/microsoft/onnxconverter-common
+  homepage: https://github.com/microsoft/onnxconverter-common
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.16.0
+  update_source:
+    type: pypi
+    id: onnxconverter-common
+  install: pip install onnxconverter-common
+  used_by:
+  - matte
+  fallback: fp32 ONNX inference
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cuda
+  notes: Builds a keep-IO-types fp16 copy of BiRefNet once; the source hash, converter version and converted hash guard its cache.
 - id: colour-science-ffmpeg-lut3d
   stage: picture
   name: colour-science + ffmpeg lut3d (+ OpenColorIO)
@@ -1297,6 +1318,48 @@ components:
   - cuda
   - apple
   notes: ONNX, light. PaddleOCR 3.8 (Apache) more accurate but heavy.
+- id: pytesseract
+  stage: thumbnails
+  name: pytesseract (Tesseract Python adapter)
+  repo: https://github.com/madmaze/pytesseract
+  homepage: https://github.com/madmaze/pytesseract
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: pytesseract 0.3.13
+  update_source:
+    type: pypi
+    id: pytesseract
+  install: pip install 'rushes[ocr]'; install the tesseract executable with the operating system
+  used_by:
+  - thumbnail screen chrome removal
+  fallback: deterministic horizontal-strip and UI-density heuristics
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: The Apache-2.0 Python adapter calls the Apache-2.0 Tesseract program as a subprocess; neither is vendored.
+- id: imagehash
+  stage: thumbnails
+  name: ImageHash
+  repo: https://github.com/JohannesBuchner/imagehash
+  homepage: https://github.com/JohannesBuchner/imagehash
+  licence: BSD-2-Clause
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: ImageHash 4.3.2
+  update_source:
+    type: pypi
+    id: ImageHash
+  install: pip install ImageHash
+  used_by:
+  - thumbnail near-duplicate gate
+  fallback: built-in scipy DCT pHash with the same 64-bit Hamming-distance gate
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Optional convenience implementation; scipy is already a core dependency.
 - id: caption-metadata-lint
   stage: qa
   name: Caption / metadata lint (home)
@@ -2215,13 +2278,25 @@ models:
   licence: Apache-2.0
   tier: core
   core_set: true
-  used_by: skin; places the skin mask (eyes, brows, lips, nostrils cut out)
+  used_by: skin masks; thumbnail EAR, expression, pose and distinct-expression scoring
   files:
   - name: face_landmarker.task
     url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
     sha256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
     size: 3758596
   notes: Versioned path (float16/1); 'latest' served the same bytes on 2026-12-09.
+- id: face-landmarker
+  name: MediaPipe face landmarker (jawOpen lip-sync signal, float16)
+  licence: Apache-2.0
+  tier: core
+  core_set: true
+  used_by: per-rush picture/audio sync measurement and master lip-sync QA
+  files:
+  - name: face_landmarker.task
+    url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+    sha256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+    size: 3758596
+  notes: Versioned path (float16/1); the sync probe keeps this separate from the general face-landmark model id.
 - id: birefnet-portrait
   name: BiRefNet portrait ONNX (rembg release v0.0.0, epoch 150)
   licence: MIT

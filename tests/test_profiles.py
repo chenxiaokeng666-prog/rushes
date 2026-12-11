@@ -175,6 +175,12 @@ def test_brand_file(tmp_path):
     assert prof.get("brand_values.links") == {"Site": "https://example.org"}
 
 
+def test_loading_a_brand_file_as_a_profile_explains_instead_of_crashing(tmp_path):
+    (tmp_path / "brand.toml").write_text('[brand]\nname = "Example Show"\n')
+    with pytest.raises(P.ProfileError, match="brand file, not a profile"):
+        P.load("brand", [str(tmp_path)])
+
+
 def test_diff_and_new(tmp_path):
     rows = P.diff(P.load("talking-head"), P.load("short-vertical"))
     assert any(k == "render.height" for k, _, _ in rows)
@@ -210,12 +216,20 @@ def test_reference_doc_independent_of_port_registration_order():
     assert list(json_schema()["properties"]) == list(schema_before["properties"])
 
 
-def test_bokeh_without_matte_is_a_profile_error():
-    """bokeh blurs behind the subject matte: on without matte it would pass every piece through, so refuse it."""
-    with pytest.raises(P.ProfileError) as e:
-        P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
-    assert "bokeh.enabled" in str(e.value) and "matte.enabled = true" in str(e.value)
+def test_bokeh_without_matte_is_valid_and_skips_at_runtime():
+    """A profile may switch matte off without also finding and switching off bokeh; the stage reports the skip."""
+    prof = P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
+    assert not P.validate(prof)
     assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))
+
+
+@pytest.mark.parametrize("name", ["talking-head", "screen-tutorial"])
+def test_presenter_finish_defaults(name):
+    prof = P.load(name)
+    assert prof.get("matte.enabled") is False  # opt-in (model download, slow on CPU); bokeh waits for it
+    assert prof.get("skin.enabled") is True and prof.get("skin.rushes") == "auto"
+    assert prof.get("skin.strength") == 0.35 and prof.get("skin.protect_beard") is True
+    assert prof.get("bokeh.enabled") is True and prof.get("bokeh.strength") == 0.45
 
 
 MEDIAPIPE_BOKEH = ["bokeh.enabled=true", "matte.enabled=true", 'matte.engine="matte/mediapipe"']

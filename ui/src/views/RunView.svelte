@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Button } from '$lib/components/ui/button';
   import { onMount, untrack } from 'svelte';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { bindKeys } from '../lib/keys';
-  import { deviceLabel, fmtSecs, headline, lanes, leadStage, overallProgress, runEta, withSchedStatus, withStatus } from '../lib/runModel';
+  import { deviceLabel, fmtSecs, headline, lanes, leadStage, overallProgress, runEta, stageEta, stageSpeed, withSchedStatus, withStatus } from '../lib/runModel';
   import { nearestFrame, newestFrame, type KeptFrame } from '../lib/frameStrip';
   import LiveScrub from '../components/LiveScrub.svelte';
   import LanePanel from '../components/LanePanel.svelte';
@@ -15,18 +16,31 @@
   import EmptyState from '../components/EmptyState.svelte';
   import BeforeAfter from '../components/BeforeAfter.svelte';
 
-  let { s }: { s: Session } = $props();
+  let { s, onstart }: { s: Session; onstart?: () => void | Promise<void> } = $props();
   let selected = $state<string | null>(null);
   let scrub = $state(0);
   let strip = $state(true);
+  let clock = $state(Date.now() / 1000);
 
   // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
-  const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
+  const r = $derived(withSchedStatus(withStatus(s.run, s.status?.stages), s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
   // The lane view is for a run in progress; after it, the Device card sums up where stages ran.
   const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
   const cur = $derived(leadStage(r, s.lastSecs));
   const focus = $derived(selected ? r.stages[selected] : cur);
-  const eta = $derived(runEta(r, s.lastSecs));
+  const liveNow = $derived(r.ended ? (r.lastT ?? clock) : Math.max(r.lastT ?? 0, clock));
+  const eta = $derived(runEta(r, s.lastSecs, liveNow));
+  const stageLeft = $derived(cur ? stageEta(cur, s.lastSecs, liveNow) : null);
+  const speed = $derived(cur ? stageSpeed(cur, s.lastSecs, liveNow) : null);
+  const activeNames = $derived(new Set(s.run.order));
+  const completion = $derived.by(() => {
+    const total = r.order.length;
+    const rerun = r.order.filter((n) => activeNames.has(n)).length;
+    const cached = r.order.filter((n) => !activeNames.has(n) && r.stages[n].status === 'done').length;
+    if (r.ended && total && rerun < total && cached) return `${total} stages: ${cached} cached, ${rerun} re-run in ${fmtSecs(r.secs)}`;
+    if (r.ended) return `${r.doneCount} of ${total} stages in ${fmtSecs(r.secs)}`;
+    return `${r.doneCount} of ${total} stages done`;
+  });
   // Null (indeterminate) only while a run is starting; idle with no run is an empty ring.
   const overall = $derived(overallProgress(r, s.lastSecs));
   const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
@@ -109,6 +123,10 @@
       { keys: 'ArrowLeft / ArrowRight', what: 'Select the previous or next stage', group: 'Run', run: (e) => step(e.key === 'ArrowLeft' ? -1 : 1) },
     ]),
   );
+  onMount(() => {
+    const timer = window.setInterval(() => (clock = Date.now() / 1000), 500);
+    return () => window.clearInterval(timer);
+  });
 
   function step(d: number) {
     const i = r.order.indexOf(selected ?? r.current ?? r.order[0]);
@@ -138,18 +156,25 @@
 </script>
 
 {#if !r.run && (s.conn === 'live' || s.conn === 'norun') && !s.status}
-  <div class="panel fill">
-    <EmptyState icon="play" title="This take has not run yet">
-      <p>Press <b>Run</b> at the top right. Every stage, its frames and the agent's choices appear here while it works.</p>
+  <div class="fresh">
+    <div class="left"><LiveFrame {s} {onstart} /></div>
+    <aside class="side">
+      <section class="panel card">
+        <header><span class="label">What happens next</span></header>
+        <p class="muted small">Start the run and every stage, its frames and the agent's choices appear here while it works. You review each decision before the master is made.</p>
+      </section>
       {#if s.sources.length}
-        <div class="srcs" aria-label="Sources of this take"><SourceList sources={s.sources} /></div>
+        <section class="panel card" aria-label="Sources of this take">
+          <header><span class="label">Sources</span><div class="sp"></div><span class="muted num">{s.sources.length} file{s.sources.length === 1 ? '' : 's'}</span></header>
+          <SourceList sources={s.sources} />
+        </section>
       {/if}
-    </EmptyState>
+    </aside>
   </div>
 {:else}
   <div class="run">
     {#if r.order.length}
-      <Stepper run={withStatus(r, s.status?.stages)} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
+      <Stepper run={r} {selected} lastSecs={s.lastSecs} now={liveNow} onselect={(n) => (selected = selected === n ? null : n)} />
     {:else if s.conn === 'live' || s.conn === 'norun'}
       <div class="panel norun">No run yet for this profile: the pipeline's stages appear here as soon as it starts.</div>
     {:else}
@@ -158,7 +183,7 @@
 
     <div class="grid">
       <div class="left">
-        <LiveFrame {s} pinned={following ? null : pinned} pinnedStage={scrubStage} />
+        <LiveFrame {s} {onstart} fit pinned={following ? null : pinned} pinnedStage={scrubStage} />
         {#if scrubStage && kept.length}
           <LiveScrub frames={kept} stage={scrubStage} duration={s.duration} bind:following bind:pinned />
         {/if}
@@ -180,7 +205,7 @@
       <div class="side">
         {#if focus && selected}
           <section class="panel card enter stagecard" aria-label="Stage {focus.name}">
-            <header><h3>{focus.name}</h3><span class="chip" style="color:var(--c-{focus.layer})">{focus.layer}</span><div class="sp"></div><button class="btn ghost icon sm" aria-label="Close" onclick={() => (selected = null)}><Icon name="x" /></button></header>
+            <header><h3>{focus.name}</h3><span class="chip" style="color:var(--c-{focus.layer})">{focus.layer}</span><div class="sp"></div><Button variant="ghost" size="icon-sm" aria-label="Close" onclick={() => (selected = null)}><Icon name="x" /></Button></header>
             <dl>
               <dt>Status</dt><dd>{focus.status}{focus.cache ? ` (${focus.cache === 'hit' ? 'cached' : focus.cache === 'skip' ? 'skipped' : 'ran'})` : ''}</dd>
               {#if focus.secs != null}<dt>Took</dt><dd class="num">{fmtSecs(focus.secs)}</dd>{/if}
@@ -191,7 +216,7 @@
             {#if PICTURE.has(focus.name) && focus.status === 'done'}
               <BeforeAfter take={s.take} profile={s.profile} stage={focus.name} at={scrub} compact />
             {/if}
-            <button class="btn sm" disabled={!!s.active} onclick={rerun}><Icon name="rerun" />Re-run {focus.name} <span class="kbd">R</span></button>
+            <Button variant="outline" size="sm" disabled={!!s.active} onclick={rerun}><Icon name="rerun" />Re-run {focus.name} <span class="kbd">R</span></Button>
           </section>
         {/if}
 
@@ -201,15 +226,14 @@
             <h2>{cur ? headline(cur.name) : r.ended ? (r.ok ? 'All done' : `Stopped at ${r.failed ?? 'a stage'}`) : s.active ? 'Starting' : 'Idle'}</h2>
             <p>
               {#if cur}{cur.pieces ? `piece ${(cur.piece ?? 0) + 1} of ${cur.pieces} · ` : ''}{cur.layer} layer · stage {cur.index + 1} of {r.order.length}
-              {:else if r.ended}{r.doneCount} of {r.order.length} stages in {fmtSecs(r.secs)}
-              {:else}{r.doneCount} of {r.order.length} stages done{/if}
+              {:else}{completion}{/if}
             </p>
             {#if cur}<p class="device"><span class="chip dev {nowDevice.kind}">{nowDevice.kind}</span>{nowDevice.name}{cur.engine ? ` · ${cur.engine}` : ''}</p>{/if}
           </div>
           <div class="kv">
-            <div><small>Speed</small><b class="num">{cur?.fps ? `${cur.fps.toFixed(1)} fps` : '–'}</b></div>
-            <div><small>Stage left</small><b class="num">{cur?.eta_s != null ? fmtSecs(cur.eta_s) : cur ? 'estimating' : '–'}</b></div>
-            <div><small>Run left</small><b class="num">{eta != null ? fmtSecs(eta) : cur ? 'estimating' : '–'}</b></div>
+            <div><small>Speed</small><b class="num" data-testid="live-speed">{speed ?? '–'}</b></div>
+            <div><small>Stage left</small><b class="num" data-testid="stage-left">{stageLeft != null ? fmtSecs(stageLeft) : '–'}</b></div>
+            <div><small>Run left</small><b class="num" data-testid="run-left">{eta != null ? fmtSecs(eta) : '–'}</b></div>
           </div>
         </section>
 
@@ -263,7 +287,7 @@
       </div>
     </div>
 
-    <Timeline duration={s.duration} bind:time={scrub} peaks={s.peaks} words={s.words} pieces={s.edl?.pieces ?? []} wordsLit={r.ended || r.stages.captions?.status === 'done' ? null : (lastFrameT ?? -1)}>
+    <Timeline duration={s.duration} bind:time={scrub} peaks={s.peaks} waveState={s.peaksState} words={s.words} pieces={s.edl?.pieces ?? []} wordsLit={r.ended || r.stages.captions?.status === 'done' ? null : (lastFrameT ?? -1)}>
       {#snippet stagesLane()}
         {#each r.order as name (name)}
           {@const st = r.stages[name]}
@@ -275,11 +299,12 @@
 {/if}
 
 <style>
-  .fill { flex: 1; }
+  .fresh { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
+  @media (max-width: 1100px) { .fresh { grid-template-columns: minmax(0, 1fr); } }
   .run { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; height: 100%; min-height: 0; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; min-height: 0; }
   .left { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
-  .left :global(.frame) { flex: 1 1 auto; min-height: 0; }
+
   .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; }
   .card { padding: 16px; }
   .card header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -339,18 +364,28 @@
   .srcs { margin: 16px auto 0; width: min(440px, 100%); text-align: left; }
   @media (max-width: 1099px) {
     .run { height: auto; grid-template-rows: auto auto auto; }
-    .grid { grid-template-columns: minmax(0, 1fr); }
-    .left :global(.frame) { min-height: auto; }
+    .grid { grid-template-columns: minmax(0, 1fr); min-height: auto; }
+    .left, .side { min-height: auto; }
     .side { overflow: visible; }
   }
   @media (max-width: 600px) {
-    .run, .grid, .left, .side { gap: 10px; }
+    .run { display: flex; flex-direction: column; height: auto; min-height: 0; }
+    .grid { display: flex; flex-direction: column; min-height: auto; }
+    .run, .left, .side { gap: 10px; }
+    .left, .side { flex: none; width: 100%; min-height: auto; overflow: visible; }
     .card { padding: 12px; }
     .now { grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
     .now h2 { font-size: var(--fs-lg); }
     .kv { gap: 5px; }
     .kv div { padding: 7px; min-width: 0; }
     .kv b { font-size: var(--fs-md); }
-    .strip { max-width: 100%; }
+    .strip { max-width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(132px, 68%); overflow-x: auto; scroll-snap-type: x proximity; padding: 0 18px 6px 0; background: linear-gradient(90deg, transparent calc(100% - 18px), var(--c-bg)); }
+    .sc { max-width: none; width: 100%; scroll-snap-align: start; }
+    .sc .th { height: 72px; }
+  }
+  @media (pointer: coarse) and (min-width: 1100px) {
+    .run { height: auto; min-height: 100%; grid-template-rows: auto auto auto; }
+    .grid, .left, .side { min-height: auto; }
+    .side { overflow: visible; }
   }
 </style>

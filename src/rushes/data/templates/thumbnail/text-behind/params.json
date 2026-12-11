@@ -1,8 +1,9 @@
 {
   "name": "thumbnail/text-behind",
   "kind": "thumbnail",
+  "concept": "reaction-stat",
   "licence": "Apache-2.0",
-  "description": "A large headline across the top with the speaker's head in front of it (text behind the subject).",
+  "description": "One huge transcript-backed number on the left, a close-up presenter on the right, and supporting screen context.",
   "params": {
     "headline": {
       "type": "string",
@@ -17,26 +18,26 @@
   },
   "layout": {
     "face": {
-      "cx": 0.5,
-      "cy": 0.62,
-      "h": 0.4
+      "cx": 0.76,
+      "cy": 0.57,
+      "h": 0.54
     },
     "text": {
       "x": 0.04,
-      "y": 0.04,
-      "w": 0.92,
-      "h": 0.4,
-      "max_size": 0.24,
+      "y": 0.08,
+      "w": 0.48,
+      "h": 0.68,
+      "max_size": 0.27,
       "lines": 2,
-      "align": "center",
-      "valign": "top"
+      "align": "left",
+      "valign": "center"
     },
     "panel": {
-      "side": "top",
-      "from": 0.1,
-      "to": 0.55
+      "side": "left",
+      "from": 0.38,
+      "to": 0.7
     },
-    "depth": "behind",
+    "depth": "flat",
     "tuck": 0.35
   },
   "colors": {

@@ -39,7 +39,31 @@
 # 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
 #     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
 # 15. GET /api/takes items carry `sources` (file, role, numbers); /status stays the CLI's `rushes status` envelope.
-#     Media are streamed from disk (Range with 206, multi-range, If-Range / ETag, HEAD); sources are never served.
+#     Media are streamed from disk (Range with 206, multi-range, If-Range / ETag, HEAD); a take's own source files only through the routes of note 19.
+# 18. New project (home page): GET /api/profiles lists the profiles a run can use (name, description; no paths; not
+#     "base"). POST /api/takes {name, exist_ok?} makes one take folder under --root (one mkdir, never through a link;
+#     201, 200 with created false for an existing folder when exist_ok, else 409 locked; "profiles" and "example" are
+#     reserved). GET /api/takes/{take}/files lists its video and audio files (regular files only; hidden names, such
+#     as an upload in progress, never listed) and counts the rest. PUT /api/takes/{take}/upload/{name} streams the
+#     raw body into the take as a new file: Content-Length required (411), at most the server's upload_max (64 GiB by
+#     default, 413), 1 GiB must stay free after the running uploads' full lengths are reserved (507), 2 uploads at once
+#     (429), never overwrites (409), written to a hidden temp file and published with a hard link (else, on Linux, an
+#     atomic no-replace rename; other POSIX systems refuse with a 500 that names the file system; Windows: checked
+#     rename, best effort). The JSON bodies of POST /api/takes and POST /api/takes/example are at most 64 KiB (413). POST /api/takes/example {}
+#     copies the bundled CC0 sample take to <root>/sample-take (501 in an install without it). capabilities.new_take,
+#     upload and example say what is live. GET /api/takes/{take}/data/peaks no longer waits for a master: before a
+#     master or draft exists it draws the take's own audio. data.from (new) is master | draft | source; data.source
+#     stays the file read (out/master.mp4, work/voice.wav or a take file name); 404 "no audio track" when the take
+#     has none.
+# 19. Source media, so the UI can show a take before any run: GET (and HEAD) /media/{take}/source/{name} streams a
+#     video or audio file directly in the take folder (Range like the master; a regular file opened without following
+#     a link; never anything under _rushes; Content-Type by extension; Cache-Control private, no-store).
+#     GET (and HEAD: the same headers, no body) /media/{take}/source/{name}/poster.jpg?at=<seconds> is one JPEG frame
+#     (at most 1280 wide; default at: 10% of the duration, at most 5 s; a given `at` is cut down to whole seconds; the
+#     query is `at`, not `t`, which is the token; a take keeps at most 24 cached posters), cached as
+#     <take>/_rushes/_posters/<key>.jpg; 404 "no video stream" for an audio file; 503 missing_tool without ffmpeg.
+#     These routes come before /media/{take}/{profile}/...: a profile named "source" has no media URLs.
+#     capabilities.source_media says they are there.
 # 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan"}.
 openapi: 3.1.0
 info:
@@ -55,7 +79,8 @@ info:
     Every JSON answer is the v1 envelope of `rushes ... --json`: {rushes_json: 1, command, ok, data, error, warnings}.
     An endpoint that mirrors a CLI command runs that command's code and returns exactly the envelope it prints.
     HTTP status follows the envelope: ok 200 (202 for a started run); usage and profile_invalid 400; locked and
-    gate_failed 409; missing_tool 503; not available in this build 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
+    gate_failed 409; missing_tool 503; not available in this build 501; other errors 500. Uploads add 411 (no
+    Content-Length), 413 (too large), 429 (another upload is running) and 507 (not enough free disk space). Guard refusals: 401 (token), 421 (Host),
     403 (Origin), 415 (a POST that is not application/json), 404 (outside the root, or not there).
 servers:
   - url: http://127.0.0.1:{port}
@@ -143,6 +168,102 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - properties:
                       data: {type: array, items: {$ref: "#/components/schemas/Take"}}
+    post:
+      tags: [serve]
+      summary: "Make a new take folder under --root: {take, path, created}"
+      description: |
+        One mkdir relative to the root, never through a link (a link of that name is 400). The name is one segment
+        (letters, digits, space, '.', '_', '-'; starts with a letter or digit; at most 128; not ending in '.' or a
+        space; not a Windows device name); "profiles" and "example" are reserved (any case). An existing folder is 409
+        locked unless exist_ok is true (then 200, created false); an existing file is always 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$"}
+                exist_ok: {type: boolean, default: false}
+      responses:
+        "201": {description: 'envelope, command "serve take new"; data {take, path, created: true}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "200": {description: "the folder was there and exist_ok is true (created false)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "413": {description: "body over 64 KiB", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/takes/example:
+    post:
+      tags: [serve]
+      summary: "Copy the bundled CC0 sample take into <root>/sample-take: {take: sample-take, path, created}"
+      description: |
+        Copies take.mp4, transcript.json and MANIFEST.md (each a new file, never overwriting). When <root>/sample-take
+        already holds take.mp4 nothing is copied (200, created false). 501 when this install has no bundled sample
+        (capabilities.example false); 409 when sample-take is a link or a file.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, additionalProperties: false}}}
+      responses:
+        "201": {description: 'envelope, command "serve example"; data {take, path, created: true}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "200": {description: "already there (created false)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "413": {description: "body over 64 KiB", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/profiles:
+    get:
+      tags: [cli]
+      summary: "rushes profile list: [{name, description}] (the profiles a run of this server can use, without base; no paths)"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/takes/{take}/files:
+    get:
+      tags: [serve]
+      summary: "The video and audio files directly in a take folder: {take, path, files: [{name, size, mtime, kind}], other}"
+      description: |
+        kind is video | audio. Regular files only (links and folders left out); hidden names (an upload in progress
+        is .<name>.<hex>.part) are never listed or counted. other counts the remaining visible files. Works for an
+        empty folder (GET /api/takes lists a take only once it has a video or a run). 404 for an unknown take or a
+        take folder that is a link.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/upload/{name}:
+    put:
+      tags: [serve]
+      summary: "Upload one video or audio file into a take folder (raw body): {take, file, size}"
+      description: |
+        The body is the file, any Content-Type. name is one segment like a take name, ending in a video or audio
+        extension. The body streams to a hidden temp file (O_EXCL, no link followed, mode 0644), is fsynced and gets
+        its name with a hard link, so an existing file is never replaced (409; Windows and file systems without hard
+        links: a checked rename, best effort). A body longer or shorter than Content-Length is 400; the temp file is
+        removed on every failure.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$"}}
+        - {name: Content-Length, in: header, required: true, schema: {type: integer, minimum: 0}}
+      requestBody:
+        required: true
+        content: {application/octet-stream: {schema: {type: string, format: binary}}, "*/*": {schema: {type: string, format: binary}}}
+      responses:
+        "201": {description: 'envelope, command "serve upload"; data {take, file, size}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "411": {description: "no Content-Length (a chunked body is refused)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "413": {description: "larger than the server's upload limit (64 GiB by default)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "429": {description: "another upload is running (2 at once per server)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "507": {description: "the upload would leave less than 1 GiB free on the take's disk", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
   /api/takes/{take}/status:
     get:
       tags: [cli]
@@ -150,7 +271,14 @@ paths:
       description: Without `profile`, P is the profile of this server's newest running run for the take, else its most recently modified run folder, else `talking-head`.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
-        "200": {$ref: "#/components/responses/Envelope"}
+        "200":
+          description: "envelope; data is the typed pipeline state, including the dependency graph and live placement"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: {data: {$ref: "#/components/schemas/Status"}}
         "400": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/run:
@@ -366,8 +494,15 @@ paths:
       description: |
         words: work/words_out.json (rushes.words_out/1: words in output time, [t0, t1, text]).
         edl: work/edl.json (rushes.edl/2: kept pieces; cut points are each piece's out0 / out1).
-        peaks: {schema: "rushes.peaks/1", source, duration, rate, peaks: [[min, max], ...]} over the master (else the
-        draft) audio, `n` buckets (default 2000, 100-20000); computed once and cached in work/peaks.json.
+        peaks: {schema: "rushes.peaks/1", source, from, duration, rate, peaks: [[min, max], ...]}, `n` buckets
+        (default 2000, 100-20000). from is master | draft | source: the master's audio, else the draft's (cached in
+        work/peaks.json), else the take's own audio before any mix exists: the run's work/voice.wav, else
+        work/ingest.json's audio_file or main with its audio_track, else the take's files chosen as ingest does
+        ([ingest] audio / main globs, the largest video that is not cam*, screen*, program*, then the other videos and
+        audio files; the profile's ingest.audio_track picks the stream). Source peaks are cached as
+        work/peaks/source-<key>.json (key: file, size, mtime, stream), the run folder made if needed without following
+        a link. source names the file read (out/master.mp4, work/draft/draft.mp4, work/voice.wav or a take file name).
+        404 with the message "no audio track" when the take has no file with an audio stream.
       parameters:
         - {$ref: "#/components/parameters/take"}
         - {$ref: "#/components/parameters/profile"}
@@ -393,6 +528,50 @@ paths:
         "200": {description: "envelope, command serve open, data {path}", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
         "403": {description: "the client is not on the serve host: error.file holds the path (show it with a copy button)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
         "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/source/{name}:
+    get:
+      tags: [media]
+      summary: A video or audio file directly in the take folder (Range; HEAD too)
+      description: |
+        A regular file directly in the take folder, opened without following a link (a link, a folder, a sub-path or
+        anything under _rushes is 404). name ends in a video or audio extension; Content-Type by extension
+        (video/mp4, video/quicktime, video/x-matroska, video/webm, video/x-msvideo, video/mp2t, audio/wav, audio/flac,
+        audio/mp4, audio/mpeg, audio/aac, audio/ogg). Cache-Control: private, no-store.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: "the whole file (Accept-Ranges bytes)", content: {video/*: {}, audio/*: {}}}
+        "206": {$ref: "#/components/responses/Partial"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "416": {description: Range Not Satisfiable}
+  /media/{take}/source/{name}/poster.jpg:
+    head:
+      tags: [media]
+      summary: The headers of the GET (content type and length), no body
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {name: at, in: query, schema: {type: number, minimum: 0}}
+      responses:
+        "200": {description: headers only}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [media]
+      summary: One JPEG frame of a source video (at most 1280 wide), cached in <take>/_rushes/_posters/
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {name: at, in: query, description: "seconds into the file (default 10% of the duration, at most 5); cut down to whole seconds and clamped to the file", schema: {type: number, minimum: 0}}
+      responses:
+        "200": {description: JPEG, content: {image/jpeg: {}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {description: 'not there, or the message "no video stream" for an audio-only file', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "503": {$ref: "#/components/responses/Error"}
   /media/{take}/{profile}/master:
     get:
       tags: [media]
@@ -560,6 +739,8 @@ components:
               fps: {type: [number, "null"]}
               audio: {type: [integer, "null"], description: number of audio streams}
               offset: {type: number, description: "sync offset in seconds from ingest (file time = master time + offset)"}
+              video_delay_ms: {type: number, description: "picture-only delay in milliseconds; positive selects a later frame while audio stays on the offset clock"}
+              video_delay_source: {enum: [measured, override, none], description: "how ingest chose video_delay_ms"}
         profiles: {type: array, items: {type: string}, description: profiles that have a run folder (_rushes/<profile>)}
         runs:
           type: array
@@ -586,6 +767,33 @@ components:
         force: {type: boolean}
         no_signoff: {type: boolean}
         signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
+    Status:
+      type: object
+      required: [schema, take, profile, stages]
+      properties:
+        schema: {type: string}
+        take: {type: string}
+        profile: {type: string}
+        stages:
+          type: object
+          additionalProperties:
+            type: object
+            required: [status]
+            additionalProperties: true
+            properties:
+              status: {type: string, description: "waiting | running | done | failed (older state files may use another additive value)"}
+              secs: {type: number}
+              lane: {type: [string, "null"], description: "scheduler lane/device placement, such as local-cpu or worker-5080"}
+              waits_on: {type: array, items: {type: string}, description: "stages or resources currently keeping this stage queued"}
+        schedule:
+          type: object
+          required: [deps]
+          properties:
+            mode: {type: [string, "null"], description: "dag or serial"}
+            deps:
+              type: object
+              description: "the pipeline DAG: every stage maps to the stages that must finish before it can start"
+              additionalProperties: {type: array, items: {type: string}}
     Run:
       type: object
       required: [run_id, state, take, profile]

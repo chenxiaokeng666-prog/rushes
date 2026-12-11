@@ -71,6 +71,25 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `audio_track` | integer or string | 0.. | Which audio stream of the main file (or of the ingest.audio file) is the voice: auto reads the stream titles and takes the one marked edit, raw, mic or voice (in that order), never one marked mix, desktop, game or music, else the first; a number is the stream index (0 = first); other text picks the first stream whose title contains it. ingest.json records the choice and why. |
 | `sync` | string | `xcorr`, `none` | How extra files are synced to the main file: xcorr (audio cross-correlation) or none. |
 
+## [rushes]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `main` | object |  | Per-main-rush picture timing. Audio sync stays in ingest.offsets and is never changed here. |
+| `cam` | object |  | Per-cam-rush picture timing. Audio sync stays in ingest.offsets and is never changed here. |
+
+### [rushes.main]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `video_delay_ms` | number or string | `auto` | Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move. |
+
+### [rushes.cam]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `video_delay_ms` | number or string | `auto` | Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move. |
+
 ## [analyze]
 
 | Key | Type | Allowed | What it does |
@@ -116,8 +135,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `strip` | boolean |  | Show the current chapter as a small, always-on corner label after the opening hook. |
-| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip. |
+| `strip` | boolean |  | Show a short chapter label at each chapter start. |
+| `strip_duration` | number | 0.25..30 | Seconds each chapter label remains visible from its chapter start. |
+| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip on camera-first layouts. |
+| `strip_screen_corner` | string | `bottom-left`, `bottom-right` | Preferred corner on screen layouts; bottom corners avoid browser and application chrome. |
 | `strip_style` | string | `pill`, `plain` | Chapter strip appearance: a translucent pill or plain text with a soft shadow. |
 
 ## [cut]
@@ -231,7 +252,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine). |
+| `enabled` | boolean |  | Make soft subject alpha only for the output ranges consumed by bokeh or cut-out camera overlays (work/matte/<range>.mkv); heavy (see matte.engine). |
+| `stride` | string or integer | `auto`, `1`, `2`, `3` | Matte inference spacing: 1 = every frame; 2 or 3 = infer keyframes and reconstruct intervening low-resolution alpha with OpenCV DIS optical flow before the existing temporal filter. A reconstructed frame whose two warped neighbours disagree above 0.12 at the 95th percentile is inferred exactly. auto uses 1 when analyze activity is at least 0.08 or normalized face-track speed is at least 0.08/s; 3 when available measures are at most 0.012 and 0.015/s respectively; otherwise 2. |
 | `refine` | string | `auto`, `off`, `colour` | Experimental, off by default: on the benchmark clip it does not lower bokeh_band_range (worse on the benchmark windows) and leaves visible seams and carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys stay as they were). |
 
 ## [skin]
@@ -239,6 +261,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask). |
+| `rushes` | string | `auto`, `main`, `cam` | Which ingest role carries the presenter face: auto = the separate cam rush when present, otherwise the main talking-head rush; main or cam pins that role. Layout and camera overlays consume the matching retouched pieces. |
 | `strength` | number | 0..0.8 | skin: blend of the retouch (0 = untouched; 0.5 faint, 0.8 the most). Pores and the high-frequency band are never changed at any strength. Capped at 0.8: above it the evening's frame-to-frame shimmer on talking footage exceeds the 0.25/255 qa limit. |
 | `redness` | number | 0..1 | skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength. |
 | `protect_beard` | boolean |  | skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched. |
@@ -247,7 +270,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile error); writes the mezzanine (over skin's retouch when skin is on). Depth comes from depth.engine (flat by default). |
+| `enabled` | boolean |  | Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge decontamination; the subject's pixels are never changed). Uses full-frame presenter spans only when a take has a separate camera; camera overlays keep their recorded background. Needs matte.enabled; without a matte it reports needs matte and skips without failing. Depth comes from depth.engine (flat by default). |
 | `strength` | number | 0..1.5 | bokeh: the largest blur disc's diameter as a share of 2.5 % of the frame width (0 = no blur, 0.8 a fast lens at about a metre, 1.0 stronger). |
 | `keep_sharp` | number | 0..1 | bokeh with a depth engine: objects nearer than the subject by more than this share of the subject-to-background depth span stay sharp (a microphone, a desk edge); unused with depth.engine = flat. |
 | `grain` | boolean |  | bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the background does not look plastic next to the face. |
@@ -320,11 +343,20 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `cta` | array |  | layout: call-to-action phrases (face cue). |
 | `visual` | array |  | layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too. |
 
+## [screen]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `reframe` | string | `auto`, `off` | Screen layouts: auto removes stable browser/OS chrome and follows readable cursor, changed-region, OCR and transcript salience with held framings and eased pans; off leaves screen framing unchanged. |
+| `max_zoom` | number | 1..4 | Largest absolute screen zoom. Auto also clamps this for source resolution; 2.5 is intended for 4K screen captures, which tolerate more upscale than camera footage. |
+| `crop_chrome` | boolean |  | Crop stable browser tab/address/bookmark bars, window title bars and OS taskbars before choosing the salient screen region. The crop keeps the source/output aspect inside the detected content rectangle. |
+
 ## [moves]
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale. |
+| `cover_screen_cuts` | boolean |  | moves: cover every edit cut between screen shots, outside max_per_min and min_gap_s: alternate a small screen reframe (plus a camera-card pop when the card is present), or crossfade when no safe reframe fits. |
 | `max_per_min` | number | 0..30 | moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6). |
 | `min_gap_s` | number | 0..120 | moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6). |
 | `min_salience` | number | 0..1 | moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4). |
@@ -336,8 +368,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
+| `consistent` | boolean |  | Choose one face-relative crop, size and corner for the take. Automatic placement changes only after at least 20 seconds of sustained obstruction, through a recorded eased transition. |
 | `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
-| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
+| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto chooses the duration-weighted calmer take-wide corner when consistent is true; with consistent false it follows face yaw per sentence group and uses screen busyness as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
 | `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
 | `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
 | `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
@@ -347,6 +380,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `hide_busy` | number | 0.. | camoverlay: when both corners score above this, the overlay ducks out for that sentence group. |
 | `morph_s` | number | 0..2 | camoverlay: seconds of the eased pop in and out. |
 | `shadow` | boolean |  | camoverlay: soft two-layer drop shadow under the overlay. |
+| `keep_foreground` | string | `auto`, `off` | cutout: auto builds a rush-cached static mask from consistently segmented foreground attached to the presenter (for example a desk microphone), unions it into every scoped overlay alpha and clamps that region over time; off uses the matte unchanged. |
 
 ## [captions]
 
@@ -397,6 +431,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `audio_bitrate` | string |  | AAC bitrate of the master (stereo; YouTube recommends 384k). |
 | `intro` | string |  | Path to an intro clip joined before the edit (empty = none). |
 | `outro` | string |  | Path to an outro clip joined after the edit (empty = none). |
+| `bumper_transition_s` | number | 0..1 | Picture dissolve and presenter-tail overlap at intro/outro sting edges (s); 0 explicitly asks for hard cuts. |
 | `export_timeline` | boolean |  | Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master. |
 | `mezzanine` | string | `ffv1`, `prores` | Codec of the per-piece mezzanine and the composite window parts: ffv1 (lossless, in Matroska) or prores (ProRes 422 HQ, near-lossless, adds one generation). The delivery encode is the only lossy one with ffv1. |
 | `keep_mezzanine` | boolean |  | Keep work/mezz/ and work/render/ (mezzanine pieces, window parts, joined picture) after the master passes QA; false deletes them to bound disk use (the range cache still serves heavy stages on a re-run). |
@@ -412,6 +447,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `av_sync_ms` | number | 0.. | Maximum audio/video duration difference (ms). |
 | `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
 | `min_tail_s` | number | 0.. | edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word. |
+| `min_lead_s` | number | 0..5 | edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room. |
+| `caption_min_contrast` | number | 1..21 | captions_render gate: minimum measured contrast of an emphasis card's glyphs against its backing plate. |
 | `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
 | `warn_only` | array |  | Gate names that warn instead of failing. |
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
@@ -423,13 +460,15 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
 | `overlay_margin` | number | 0..0.25 | overlay_safe gate: every overlay (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side, measured on its visible part (a camera card's shadow room may reach the edge); vertical masters also keep clear of each vertical platform's UI bands. |
+| `overlay_min_variance` | number | 0.. | overlays_not_blank gate: minimum greyscale variance inside a visible graphics box at its sampled frames. |
+| `overlay_min_edge_density` | number | 0..1 | overlays_not_blank gate: minimum share of strong horizontal or vertical detail edges inside a visible graphics box. |
 | `min_vmaf` | number | 0..100 | VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold when the lowest VMAF of any mezzanine piece against the same master frames is under this. Not measured when the fit gives the master another shape than the mezzanine. |
 
 ## [package]
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise). |
+| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and at least eight complementary thumbnail-copy candidates (all validated by code; rules otherwise). |
 | `title` | string |  | Fixed title (overrides generated titles). {topic} and {take} are substituted. |
 | `description` | string |  | Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}. |
 | `tags` | array |  | Tags always added. |
@@ -447,8 +486,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `height` | integer | 64.. | Thumbnail height. |
 | `text` | string |  | Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none. |
 | `max_words` | integer | 0.. | Scorecard: maximum words of text. |
-| `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, thumbnail/text-behind, thumbnail/screen-callout). |
-| `face_range` | array |  | Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown. |
+| `presenter_source` | string | `auto`, `main`, `cam` | Presenter source for thumbnail cut-outs: auto prefers a dedicated camera rush with a usable face track, main uses the primary rush, and cam requests the camera but falls back to main when it is unavailable. |
+| `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>). The professional built-ins are thumbnail/split (face over a dimmed screen card/grid), thumbnail/screen-callout (chrome-free 2-3x UI crop), and thumbnail/text-behind (reaction + transcript-backed number over screen context). |
+| `attempts` | integer | 1..24 | Maximum frame/crop/copy/grade combinations tried for each candidate. If none passes every gate, the best failed option is kept with a warning in thumbnails.json and the run log. |
+| `context_zoom` | array |  | Minimum and maximum screen-context zoom. Chrome is removed before a salient crop in this 2-3x range is chosen. |
+| `skin_finish` | number | 0..0.2 | Subtle thumbnail-only frequency-separated skin finish with local Lab tone evening (0 = off; capped at 0.2, pores retained, beard/eyes/brows/lips protected, never generative). |
+| `min_phash_distance` | integer | 1..64 | Minimum 64-bit perceptual-hash Hamming distance from an earlier candidate; lower refuses near-identical patterns. |
+| `face_range` | array |  | Hard gate: presenter face height as a share of thumbnail height, [min, max] (professional default [0.40, 0.68]); the full face must also remain inside the frame with margin. |
 | `min_contrast` | number | 1..21 | Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs. |
 
 ## [shorts]
@@ -528,6 +572,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | What it does |
 |---|---|---|
 | `model` | string | BiRefNet model: auto (CPU or a GPU with under 10 GB of memory -> general-lite; 10 GB or more -> portrait; 24 GB or more -> hr-matting), or one named explicitly (always wins): hr-matting (2048 px input, best hair), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>. |
+| `precision` | string | ONNX precision. auto uses fp16 on CUDA when onnxconverter-common is installed, otherwise fp32. FP16 is never used on non-CUDA backends; the first remote-worker frame is checked against fp32. |
+| `cuda_algo` | string | CUDA EP cuDNN convolution search. exhaustive gives the fastest steady state; heuristic starts faster. |
+| `trt` | boolean | Use TensorRT EP ahead of CUDA when ONNX Runtime exposes it. Off by default because engine build is slow. |
 | `temporal` | number | Strength of the motion-adaptive temporal alpha filter: 0 = per-frame mattes, 1 = strongest smoothing on still pixels (moving pixels always follow the new frame). |
 | `mediapipe_model` | string | matte/mediapipe segmenter: multiclass (hair is its own class; person = 1 - background) or selfie (smaller, single class). |
 

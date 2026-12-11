@@ -1,20 +1,31 @@
 # matte
 
-**Layer:** picture (after audio). Off by default (`[matte] enabled = false`).
+**Layer:** picture (after audio). Off in `base`; on in `talking-head` and `screen-tutorial`.
 
 ## What it does
 
-For every kept piece of the edit, a soft alpha of the person on camera: `work/matte/<piece>.mkv`, FFV1 `gray16le`,
-exactly the piece's frames at the **output rate**, at the rush's own size (0 = background, 65535 = subject). Skin retouch, background blur
-(bokeh), cut-out camera overlays and thumbnail cut-outs read it. The camera rush is the take's camera file when it has
-one, else the main file; pieces are mapped to it with its sync offset.
+For the kept ranges that a picture stage will actually consume, a soft alpha of the person on camera:
+`work/matte/<range>.mkv`, FFV1 `gray16le`, exactly that range's frames at the **output rate**, at the rush's own size
+(0 = background, 65535 = subject). Bokeh consumes whole visible main-picture pieces. A cut-out camera overlay consumes
+only its shown sentence groups outside full-face layout beats; its ranges are expanded on both sides by
+`camoverlay.morph_s + layout.transition_s`. Hidden groups and the rest of the full-frame camera beats are not matted.
+Thumbnail cut-outs infer their selected still independently, and skin does not read alpha. The camera rush is the
+take's camera file when it has one, else the main file; ranges are mapped to it with its sync offset.
 
-Per piece, the engine is asked for the piece's frames on the camera rush **conformed to the output rate** from the
+Per planned range, the engine is asked for those frames on the camera rush **conformed to the output rate** from the
 rush's start: the same constant-frame-rate grid render cuts on, so alpha frame `i` is the picture of output frame
 `f0 + i` whatever the rush's own rate (a 25 fps camera in a 30 fps edit, a variable-frame-rate phone recording). The
 range is padded by half a second on each side so the temporal filter is warm at the first frame. Results are cached
-per range in the user cache folder, keyed on rush positions (which do not move when an earlier piece changes), so
-after an edit only the changed pieces are matted again (`cache.range_max_gb` caps the cache).
+per range in the user cache folder, keyed on the planned rush-frame bounds (which do not move when an earlier piece
+changes), the resolved stride and the engine fingerprint. Changing an unrelated overlay span therefore does not
+invalidate another range (`cache.range_max_gb` caps the cache).
+
+For a cut-out overlay with `camoverlay.keep_foreground = "auto"`, matte also samples up to 12 of the planned overlay
+alphas and their camera pixels across the take. Pixels that stay visually stationary, have recurring segmentation
+confidence and belong to a component attached to the stable presenter become one low-resolution static foreground mask. The mask is slightly dilated and feathered, cached
+per rush and sampled alpha content, then unioned into only the scoped files consumed by camoverlay. Marked pixels are
+clamped to the same alpha on every frame, so a stationary microphone or boom arm cannot turn translucent or flicker.
+`work/matte/foreground.mkv` is the one-frame cached mask; no full unscoped take alpha is created.
 
 A piece must lie on the camera rush: one that starts before the rush does (a camera started after the main
 recording) or ends more than 2 frames after its last frame is **skipped** with a reason. Up to 2 frames past the end
@@ -24,6 +35,15 @@ Every engine's raw matte goes through the same steps: inference at low resolutio
 full-resolution luma that may only move the edge inside the low-resolution matte's own 3x3 band (no dark-hair smear),
 the motion-adaptive temporal filter (still pixels average over frames, moving pixels follow at once; strength
 `matte.params.temporal`), and a 0.8 px feather at 1920 px wide.
+
+`matte.stride` controls low-resolution inference. `1` infers every frame. `2` or `3` infers the first, last and every
+stride-th frame; an in-between alpha is reconstructed before temporal smoothing by warping both neighbouring keyframe
+alphas into it with OpenCV DIS flow on low-resolution luma, then blending by temporal distance. If the 95th percentile
+of the two warped alphas' absolute disagreement exceeds 0.12, that frame is inferred too. `auto` resolves per range:
+stride 1 when analyze activity reaches 0.08 or normalized face-centre speed reaches 0.08 frame diagonals/s; stride 3
+when the available measures stay at or below 0.012 and 0.015/s respectively; otherwise stride 2 (including missing
+analysis). The resolved stride and adaptive inference count are recorded. On a remote run the client sends only the
+scheduled keyframes and adaptive refinements in its lossless proxy; the worker simply infers the frames it receives.
 
 **Refinement for coarse mattes** (`matte.refine`, default `off`; experimental). A low-resolution matte
 (`matte/mediapipe`) has a wide soft edge: a little alpha over plain background next to the person, too little inside
@@ -56,7 +76,7 @@ face engine installed) every piece is matted.
 
 | Engine | Licence | Needs | Note |
 |---|---|---|---|
-| `matte/birefnet` | MIT (code and weights) | `onnxruntime` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `auto` (default, see below), `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always a BiRefNet model; rembg and its non-commercial default model are never used. Slow on CPU (about 6.5 s a frame with general-lite); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
+| `matte/birefnet` | MIT (code, weights and fp16 converter) | `onnxruntime` + `onnxconverter-common` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `auto` (default, see below), `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always a BiRefNet model; rembg and its non-commercial default model are never used. Slow on CPU (about 6.5 s a frame with general-lite); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
 | `matte/mediapipe` | Apache-2.0 | `mediapipe` (same extra) and `rushes models fetch mediapipe-selfie-multiclass` | Fast on CPU; softer at hair. Good enough for a small corner camera overlay. `matte.params.mediapipe_model`: `multiclass` (default) or `selfie`. |
 
 Memory per worker on CPU (measured at 1080p): `matte/mediapipe` about 0.5 GB; `matte/birefnet` 6-8 GB with the
@@ -79,8 +99,30 @@ runtime is installed). An engine that cannot run fails the stage with the fix.
 On a remote worker, dynamic BiRefNet exports infer ordered frames in batches. `RUSHES_MATTE_BATCH` on the worker sets
 the limit (1-32); otherwise it is 4, or 8 on a GPU with at least 24 GB. Before inference, the model/source geometry
 and `RUSHES_MATTE_BUDGET_MB` reduce that limit to a deterministic effective width. Batch boundaries restart at each
-piece even when tiny pieces share a transport job. The effective width is part of the range-cache engine fingerprint
-and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
+piece even when tiny pieces share a transport job. The width is a performance setting: alpha may differ at the ULP
+level between batch sizes (within one 8-bit code), and the range cache treats them as the same result, so it is not in
+the engine fingerprint (precision, model and stride are). It is recorded in `state.json` as
+`engines[].cache_material.inference_batch`, and the widths a worker actually used as
+`engines[].worker_inference_batches`, for diagnostics only. On a CUDA worker that width is an
+upper bound: the worker lowers it to what fits the GPU memory free when the job starts, and halves it when inference
+crawls under memory pressure, with a warning event either way (docs/remote-workers.md).
+
+CUDA uses full ONNX Runtime graph optimisation, TF32, `kSameAsRequested` arena growth and explicit input/output
+binding. `matte.params.cuda_algo = "exhaustive"` (default) lets cuDNN benchmark convolution algorithms for the best
+steady-state speed; use `"heuristic"` when worker startup time matters more. `matte.params.precision = "auto"` builds
+one fp16 ONNX copy next to the downloaded model when the converter is installed, while keeping float32 inputs and
+outputs. Its name is keyed by the source SHA-256 and converter version, and a `.sha256` sidecar verifies the converted
+file. This is CUDA-only; other backends resolve to fp32. On a worker, the first fp16 frame is also inferred with a
+low-memory CPU fp32 reference, so full fp16 and fp32 CUDA arenas never coexist. Rushes keeps fp16 only when the mean
+alpha drift is at most 0.5/255, the 99.9th percentile at most 4/255 and every pixel within 64/255 (a few matte-edge
+pixels always move in half precision; the bulk of the frame must not), with no non-finite values; otherwise the worker logs the measured drift, releases
+fp16 and uses fp32 CUDA for that model and device. The resolved precision and converter version are in the range-cache
+fingerprint and `state.json` `engines[].cache_material`.
+
+`matte.params.trt = true` puts TensorRT EP ahead of CUDA when ONNX Runtime exposes it, enables its engine cache below
+the Rushes models cache, and follows the selected precision. It is off by default because the first engine build can
+take minutes. To verify a run, inspect the worker log for `onnxruntime providers`, `effective precision`, and the fp16
+numerics check, then inspect `state.json` for `engines[].cache_material.precision` (and `tensorrt`).
 
 ## Profile keys it reads
 
@@ -88,16 +130,23 @@ and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
 |---|---|---|
 | `matte.enabled` | `false` | Run the stage. |
 | `matte.engine` | `matte/birefnet` | Engine id. |
+| `matte.stride` | `auto` | `auto`, 1, 2 or 3; inference spacing with flow reconstruction and adaptive refinement. |
 | `matte.refine` | `off` | Experimental. `off`, `colour`, or `auto` (`colour` over `matte/mediapipe`, `off` over every other engine). |
 | `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
+| `matte.params.precision` | `auto` | `auto` uses fp16 on CUDA when conversion is available; `fp32` or `fp16` pins it. Non-CUDA backends use fp32. |
+| `matte.params.cuda_algo` | `exhaustive` | cuDNN convolution search on CUDA: `exhaustive` or faster-starting `heuristic`. |
+| `matte.params.trt` | `false` | Use TensorRT EP when available; its first engine build can take minutes. |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |
+| `camoverlay.keep_foreground` | `auto` | Build and clamp the cached static attached-foreground mask for cut-out consumers; `off` skips it. |
 | `cache.range_max_gb` | `20` | Range cache cap. |
 
 ## Writes
 
-`work/matte/<piece>.mkv` and `work/matte.json` (`rushes.matte/1`): per piece the engine, backend, rate (`fps`, the
-output rate), frames, rush frame range, `stability` and `area`, or `skipped` with the reason.
+`work/matte/<range>.mkv` and `work/matte.json` (`rushes.matte/1`): per range the original piece, output and rush frame
+bounds, consumers, resolved stride, engine, backend, rate (`fps`), frames, `stability` and `area`, or `skipped` with
+the reason. Foreground-clamped ranges also record `foreground_flicker` and `foreground_pixels`; the top-level
+`foreground` record names its algorithm, sample count and cache hit/miss. A whole-piece range retains the historical four-digit file name.
 
 - **Static shot** (what `stability` counts): a pair of consecutive frames where no scene cut from analyze falls between
   them and the analyze activity (mean absolute luma difference per second, 0..1) of the rush second holding the frame
@@ -113,6 +162,7 @@ output rate), frames, rush frame range, `stability` and `area`, or `skipped` wit
 
 - `matte_stability`: every piece's stability at most `qa.matte_stability` (default 0.010, 1 % of pixels per frame).
 - `matte_empty`: every piece with a face covers at least `qa.matte_min_area` (default 0.02) of the frame.
+- `overlay_alpha_stable` (through camoverlay): static attached-foreground alpha flicker at most 0.002 per frame.
 - `matte_refine_area`, `matte_refine_blocks` (only when `matte.refine` refined a piece): the refinement lost at most
   1 % of the coarse subject in its box, and added no tile-border structure (blockiness at most 1.5 over the coarse
   matte's own).

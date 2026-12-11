@@ -634,7 +634,7 @@ def test_disabled_stage_key_makes_no_http_call(worker_factory, ctx_factory, monk
     monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # an unreachable worker gives the same key
     assert cache_key(ctx, st) == k1
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
-    ctx = ctx_factory(**{"matte.enabled": True, "fake.engine": "fake/flaky-gpu"})
+    ctx = ctx_factory(**{"matte.enabled": True, "bokeh.enabled": True, "fake.engine": "fake/flaky-gpu"})
     assert cache_key(ctx, st) != k1 and len(calls) == 1  # enabled: the engine (and the worker) is part of the key
 
 
@@ -686,7 +686,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     info = worker.health()["engines"]["matte/birefnet"]
-    assert info["cache_material"] == {"cuda": {"inference_batch_limit": 6, "frame_budget": MATTE_FRAME_BUDGET}}
+    material = info["cache_material"]["cuda"]
+    assert material["inference_batch_limit"] == 6 and material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert material["precision"] in ("fp16", "fp32") and isinstance(material["tensorrt_available"], bool)
     monkeypatch.delenv("RUSHES_MATTE_BATCH")
     automatic = Worker(
         token=TOKEN,
@@ -695,7 +697,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     auto_info = automatic.health()["engines"]["matte/birefnet"]
-    assert auto_info["cache_material"] == {"cuda": {"inference_batch_limit": 8, "frame_budget": MATTE_FRAME_BUDGET}}
+    auto_material = auto_info["cache_material"]["cuda"]
+    assert auto_material["inference_batch_limit"] == 8 and auto_material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert auto_material["precision"] == material["precision"]
 
 
 @pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
@@ -930,7 +934,6 @@ def test_thumbnail_cutout_goes_to_a_worker_that_has_birefnet(worker_factory, ctx
 
     biref = PORTS["matte"].engines()["matte/birefnet"]
     monkeypatch.setattr(biref, "_probe", lambda b: threading.current_thread() is not threading.main_thread())
-    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
     rm.reset_clients()
     w = worker_factory(engines=["matte/birefnet"], busy_check=lambda: "")
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
@@ -1096,6 +1099,60 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     assert len(blobs) == 1 and blobs[0].name != sha256_file(clip)  # the proxy, not the rush
     assert any("timings for 18 frames" in s and "upload" in s and "download" in s for s in logs), logs
     assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
+
+
+def test_matte_stride_remote_proxy_contains_only_keyframes(worker_factory, clip, tmp_path, monkeypatch):
+    """The client reconstructs the full range; an unchanged worker sees only the scheduled inference frames."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import MatteReq, read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)  # isolate proxy thinning from adaptive refinement
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    req = MatteReq(rush=clip, f0=3, f1=21, fps=30.0, stride=3)
+    logs: list[str] = []
+    rctx = EngineCtx("remote:cuda", tmp_path / "r-stride", {"temporal": 0.0}, logs.append)
+    rctx.scratch.mkdir()
+    got = remote.run(req, rctx)
+    lctx = EngineCtx("cpu", tmp_path / "l-stride", {"temporal": 0.0}, lambda s: None)
+    lctx.scratch.mkdir()
+    want = eng.run(req, lctx)
+    assert got.frames == want.frames == 18
+    assert any(s.startswith("remote: timings for 7 frames") for s in logs), logs
+    assert any("stride 3, inferred 7/18, adaptive 0" in s for s in logs), logs
+    for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+        assert np.array_equal(a, b)
+
+
+def test_matte_stride_remote_range_past_the_rush_end_keys_the_last_decoded_frame(worker_factory, clip, tmp_path, monkeypatch):
+    """Regression (12-10, nasa-gavin-30): the range cache pads the last piece by ``overlap_s`` past the rush's end, so
+    the decode stops early (the rush's frames plus ``TAIL_CLONE`` clones). Like stride 1 and the local stride path, the
+    remote stride path keys the last frame it actually decoded instead of failing "yielded 59 of 65 matte keyframes"."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import TAIL_CLONE, MatteReq, read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    for stride, f0 in ((2, 13), (2, 14), (3, 13)):  # decoded count odd / even against the stride
+        req = MatteReq(rush=clip, f0=f0, f1=45, fps=30.0, stride=stride)  # the 1 s clip has 30 frames
+        rctx = EngineCtx("remote:cuda", tmp_path / f"r-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        rctx.scratch.mkdir()
+        got = remote.run(req, rctx)
+        lctx = EngineCtx("cpu", tmp_path / f"l-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        lctx.scratch.mkdir()
+        want = eng.run(req, lctx)
+        assert got.frames == want.frames == 30 + TAIL_CLONE - f0, (stride, f0)
+        for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+            assert np.array_equal(a, b), (stride, f0)
 
 
 def test_a_protocol_2_worker_is_refused_with_update_instructions():
@@ -1266,13 +1323,14 @@ def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
     with first.lock:
         first.deadline = time.monotonic() - 1
     first_thread.join(1)
-    assert not first_thread.is_alive() and first.reason == "lease expired" and "cancelled" in str(first_errors[0])
+    assert not first_thread.is_alive() and first.reason.startswith("lease expired: no heartbeat for ")
+    assert str(first_errors[0]).startswith("worker ended the job: lease expired")
     assert not w.gpu.locked() and not w.active
 
     second_thread, second_errors = started("2" * 32)
     assert w.cancel_job("2" * 32)
     second_thread.join(1)
-    assert not second_thread.is_alive() and "cancelled" in str(second_errors[0])
+    assert not second_thread.is_alive() and "worker ended the job: client request" in str(second_errors[0])
     assert not w.gpu.locked() and not w.active
 
 

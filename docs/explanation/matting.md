@@ -62,8 +62,10 @@ reason rather than given an empty subject; the `matte_empty` gate catches a matt
 
 - **Moving cameras**: stability is only measured on still shots; a handheld camera gets the same filtering, but the
   gate cannot vouch for it.
-- **Objects the person holds**: segmentation models decide what counts as "person"; a microphone or a mug in hand may
-  go either way. Bokeh's depth mode (`depth.engine = "depth/vda-small"`) keeps near objects sharp regardless.
+- **Moving objects the person holds**: segmentation models decide what counts as "person"; a moving mug may still go
+  either way. Cut-out overlays preserve stationary attached objects such as a desk microphone with
+  `camoverlay.keep_foreground = "auto"`; bokeh's depth mode (`depth.engine = "depth/vda-small"`) keeps near objects
+  sharp regardless.
 - **Video-native matting** (models that track the person through the clip, such as MatAnyone 2) would remove the need
   for the temporal filter. Its code and weights are non-commercial, so it ships only as an opt-in plugin
   (`plugins/rushes-matanyone2`, `plugins.allow = ["matte/matanyone2"]`); the benchmark page has its row.

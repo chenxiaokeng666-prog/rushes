@@ -28,7 +28,10 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips
   are conformed to FFV1 parts (plan size, exact rate, the master's colour). The intro is at the head by default or in
   the EDL's frame-exact gap after the hook; the outro remains at the tail. Their audio is
-  joined to the mix as PCM. The parts are read as one ffconcat list with explicit durations and encoded once for
+  joined to the mix as PCM. Each sting part is trimmed to its counted CFR frame span and its joins dissolve in place
+  for `render.bumper_transition_s` (0.3 s by default), changing no part or master frame count; 0 explicitly requests
+  hard cuts. An after-hook sting also lets the presenter's natural post-word tail finish under its opening audio. The
+  parts are read as one ffconcat list with explicit durations and encoded once for
   delivery; audio and picture must end within one frame of each other.
 
 **Colour** is decided once per render: the source's tags when it has a known matrix, otherwise BT.709 for HD (720 lines
@@ -74,6 +77,7 @@ Alternatives:
 | `render.audio_bitrate` | `"320k"` | AAC bitrate. |
 | `render.intro` | `""` | Intro clip; joined before the edit unless `intro.place = "after_hook"`. |
 | `render.outro` | `""` | Outro clip joined after the edit. |
+| `render.bumper_transition_s` | `0.3` | In-place picture dissolve and presenter-tail overlap at sting edges; `0` requests hard cuts. |
 | `render.export_timeline` | `true` | Read by `cut`, which writes the timeline. |
 | `render.mezzanine` | `"ffv1"` | Mezzanine and window-part codec: `ffv1` (lossless) or `prores` (ProRes 422 HQ, one more near-lossless generation). |
 | `render.keep_mezzanine` | `false` | Keep `work/mezz/` and `work/render/` after the master passes QA. With `false`, window parts go after every render and the mezzanine after a passed QA; a later render links the pieces back from the range cache (the writer does not run again unless its inputs changed), so only the window render is repeated. |

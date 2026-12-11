@@ -21,11 +21,16 @@ markers, repeated content terms, the plan's topic keywords, and optional
 starts at least `captions.emphasis_min_gap` (20 s) apart, and leaves out graphics cards and B-roll unless
 `captions.emphasis_overlays` is true.
 
-Each selected card is an exact consecutive 2-3-word echo from the edited words, upper-cased without rewriting. It
+Before selection, ASR variants `24 -7`, `24-7`, `24 7` and `twenty four seven` become the timed quantity `24/7`, and
+dangling punctuation is removed. Ordinary quantities such as `20 agents` stay intact; bare number fragments and text
+with no real word or quantity are lint-dropped with a reason in `captions.json`.
+
+Each selected card is an exact consecutive spoken echo (normally 2-3 words; canonical `24/7` may stand alone). It
 starts on the first word, holds 1.0-2.8 s, and can reveal one word at a time with `captions.emphasis_build`. The look is
-lower-centre, boxless white text in heavy Inter Bold (bundled under OFL-1.1; a configured brand font still wins), with
-a soft shadow and exactly one keyword in `brand_values.accent_color` (warm yellow `#FFD34D` when no brand accent is
-configured). No model is needed for selection; any future
+an opaque dark lower-third plate with fully opaque, 1080p-readable heavy Inter Bold (bundled under OFL-1.1; a configured
+brand font still wins), fading only over 0.1 s at its edges, with exactly one keyword in
+`brand_values.accent_color` (warm yellow `#FFD34D` when no brand accent is configured). Placement stays above the
+running-caption baseline and out of the busy centre. No model is needed for selection; any future
 model ranking or phrase proposal must pass the same exact-substring validator before it can affect a card.
 
 Cards are caption review decisions with their deterministic reason. Rejecting a `caption:` decision writes the normal

@@ -357,7 +357,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/plan.json` | `rushes.plan/1` | plan | chapters by sentence id, layout hints, proposals and their validation result |
 | `work/edl.json` | `rushes.edl/2` | cut (+ scan) | pieces `{rush, src0, src1, out0, out1, f0, f1}`, kept and cut sentence ids with reasons, chapters in output time, fps, runtime |
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
-| `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
+| `work/matte/<range>.mkv` | | matte | FFV1 gray16 alpha per consumer-scoped piece range (also in the range cache) |
 | `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
 | `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, chapterstrip, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |
@@ -523,6 +523,40 @@ v0.1's `rushes.llm` stays the only path to a model. Additions:
 - `skills/rushes/SKILL.md` is the procedure; it tells agents to edit profiles and edits files, never code, and to stop
   before publishing.
 - A thin MCP server may be generated from the contract after v1.0 (not a goal before).
+
+### 8.10 Web UI look and components
+
+The studio (`rushes serve`, ADR 0019) is black and white. `ui/src/lib/tokens.ts` is the single source; a unit test
+checks every contrast pair (WCAG AA) and that every colour token is a neutral grey except the two status hues.
+
+| Token | Dark (default) | Light | Use |
+|---|---|---|---|
+| `bg` / `surface` / `raised` / `hover` | `#0a0a0a` / `#111111` / `#1a1a1a` / `#242424` | `#ffffff` / `#fafafa` / `#f2f2f2` / `#e8e8e8` | page, panels, controls, hover |
+| `line` | `#2a2a2a` | `#dcdcdc` | borders |
+| `text` / `muted` / `faint` | `#f5f5f5` / `#a3a3a3` / `#8c8c8c` | `#0a0a0a` / `#4d4d4d` / `#666666` | text by importance |
+| `accent` / `accentText` | `#fafafa` / `#0a0a0a` | `#0a0a0a` / `#fafafa` | primary actions, the current item |
+| `ok` | `#e5e5e5` | `#262626` | done (with an icon and a word, never colour alone) |
+| `warn` | `#d4b06a` | `#7a5a00` | needs attention (muted amber) |
+| `bad` | `#f2726f` | `#c0262d` | errors and destructive actions (restrained red) |
+| pipeline layers | grey ramp `#767676` to `#f5f5f5` | grey ramp `#262626` to `#757575` | stepper and timeline lanes, always labelled |
+
+Hierarchy comes from contrast, weight, size and spacing, never from hue. Focus is a 2 px ring in the text colour
+(white on dark, black on light). The video area stays black in both themes. Motion is 150 to 200 ms and off under
+`prefers-reduced-motion`. App chrome is not selectable text (no stray caret or selection when clicking around); paths,
+commands and transcripts stay selectable.
+
+Generic controls come from maintained open-source libraries, not hand-rolled code: shadcn-svelte components (MIT,
+copied into `ui/src/lib/components/ui`) on bits-ui primitives (MIT: dialog, tabs, radio group, select, dropdown menu,
+tooltip, slider, with their keyboard and focus behaviour), Tailwind CSS v4 (MIT, build time), Lucide icons (ISC) and
+svelte-sonner toasts (MIT). The shadcn colour variables are written from the same palette (`shadcnVars`). Domain views
+(timeline, before / after, live scrub, the preview box) stay custom.
+
+The home page lists projects (take folders) with a state and one next action each (not started, running with a
+percentage, needs review, done, stopped), and leads with **New project**: name a folder, add footage (upload, or copy
+files into the folder shown; files are picked up as they arrive), pick or make a profile, start. The run view's preview
+box is a state machine with something useful in every state: where to add footage, the take itself before a run (with
+its facts and Start run), the stage checklist while a run starts, the live frame, the cause and fix of a failure with
+Retry, and the finished video.
 
 ## 9. Profile system
 
@@ -736,14 +770,13 @@ grain measured on flat background and re-added; optional face sharpen (unsharp, 
 
 - **Does:** places the camera over the primary rush in screen formats. Styles: `rounded` (default; analytic
   anti-aliased rounded rectangle, inset ring, two-layer soft shadow), `circle`, `cutout` (uses the matte). Ported
-  framing: a static crop around the median face box (no tracker wobble). Ported smart corner: the corner under the
-  overlay is scored per sentence group by edge density plus frame difference; it moves only between sentence groups,
-  never mid-sentence, after at least `min_dwell` seconds, when the other corner is calmer than `calm_ratio` of the
-  busy one; when both corners are busy it ducks out. Morphs (0.35 s, cubic) between full-frame face and corner when a
-  face piece is adjacent; pops otherwise.
+  framing: one static crop around the median face box over visible spans (no tracker wobble). By default the scored
+  corners choose one take-wide placement; only at least 20 seconds of sustained obstruction permits a recorded cubic
+  move. Cut-outs union a cached stationary attached-foreground mask into their temporally clamped alpha. Morphs
+  (0.35 s, cubic) between full-frame face and corner when a face piece is adjacent; appearances ease otherwise.
 - **Output:** alpha overlay clips per run of screen pieces, boxes registered in `work/overlays/camoverlay.json` for caption avoidance.
-- **Gates:** overlay never overlaps a registered caption box or graphic; no moves mid-sentence; border <= 2 px at
-  1080p equivalent.
+- **Gates:** overlay never overlaps a registered caption box or graphic; geometry is fixed except recorded eased
+  changes; static foreground alpha does not flicker; border <= 2 px at 1080p equivalent.
 - **Tests:** corner chooser property tests (hysteresis: no move within `min_dwell`; deterministic), synthetic render
   of one frame per style compared with a golden still (SSIM >= 0.99).
 
@@ -816,8 +849,8 @@ ADR 0008. Templates (`lower-third/*`, `link-card/*`, `chapter-card/*`, `end-card
 a parameter schema, rendered once per cue as alpha clips by the `graphics` port (HyperFrames pinned, telemetry off; or
 Remotion 4.x plugin). Cues come from rules (lower third at the first sentence; link card when a registered link phrase
 is spoken, at most once per link, at least 20 s apart; chapter card at each chapter) or the edits file. Placement
-avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals are
-waterfall entries (binary opacity, overlapping 1-2 frames, power4.out), exits are mirrored power4.in, travel about 12 %
+avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals reveal
+the surface and text together (all content starts within two frames, binary opacity, power4.out), exits are mirrored power4.in, travel about 12 %
 of the frame; SFX for card in/out are optional CC0 sounds placed by the audio stage's SFX bus.
 
 - **Gates:** template lint (no remote URLs, fonts loaded, eases parsed, durations within bounds); rendered clip has an
@@ -827,10 +860,11 @@ of the frame; SFX for card in/out are optional CC0 sounds placed by the audio st
 
 ### 10.13b chapterstrip (picture) — new, off by default
 
-The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small current-chapter label
-uses those boundaries in one selected corner (`strip_corner`) as either a translucent pill or plain shadowed text
-(`strip_style`). It leaves the first chapter's first three seconds clean, fades at boundaries, and is suppressed under
-designed cards and full-frame base overlays. Each visible span is a transparent still registered in
+The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small chapter-start label
+uses the plan's specific title for `strip_duration` seconds as either a translucent pill or plain shadowed text
+(`strip_style`). Consecutive duplicate titles merge; screen layouts use `strip_screen_corner` in the lower third above
+captions and away from camera overlays, avoiding top chrome. It eases in/out and is suppressed under designed cards
+and full-frame base overlays. Each visible span is a transparent still registered in
 `work/overlays/chapterstrip.json`, so captions avoid it and the normal render composites it. Profiles targeting Shorts
 and derived Shorts omit it. The implementation uses the core image renderer and bundled font, with no graphics engine.
 

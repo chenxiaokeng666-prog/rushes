@@ -29,6 +29,51 @@ export interface Capabilities {
   cam_corner?: boolean;
   /** `signoff: true` on run / rerun (hands-on); absent on older serves. */
   signoff: boolean;
+  /** POST /api/takes (a new take folder under the root) and GET /api/takes/{take}/files. */
+  new_take?: boolean;
+  /** PUT /api/takes/{take}/upload/{name}: footage uploaded from the browser. */
+  upload?: boolean;
+  /** POST /api/takes/example: the bundled CC0 sample take (a source checkout; not in a wheel install). */
+  example?: boolean;
+  /** /media/{take}/source/{name} (and its poster.jpg): the take's own files, before any run. */
+  source_media?: boolean;
+}
+
+/** GET /api/profiles (`rushes profile list`, without paths). */
+export interface ProfileRow {
+  name: string;
+  description: string;
+}
+
+/** One question of the first-run profile builder (GET /api/profile/questions). */
+export interface ProfileQuestion {
+  id: string;
+  label: string;
+  kind: 'text' | 'choice' | 'boolean' | 'colour' | 'file' | string;
+  choices: (string | boolean)[];
+  default: string | boolean | number | null;
+  help: string;
+}
+
+export interface NewTake {
+  take: string;
+  path: string;
+  created: boolean;
+}
+
+export interface TakeFile {
+  name: string;
+  size: number;
+  mtime: number;
+  kind: 'video' | 'audio';
+}
+
+export interface TakeFiles {
+  take: string;
+  path: string;
+  files: TakeFile[];
+  /** Files in the folder that are not video or audio (they are ignored). */
+  other: number;
 }
 
 export interface TakeRun {
@@ -64,6 +109,8 @@ export interface Source {
   size?: number | null;
   audio?: number | null;
   offset?: number | null;
+  video_delay_ms?: number | null;
+  video_delay_source?: 'measured' | 'override' | 'none';
 }
 
 export type RunState = 'running' | 'paused' | 'done' | 'failed' | 'cancelled';
@@ -430,7 +477,11 @@ export interface Edl {
 }
 export interface Peaks {
   schema: string;
+  /** The file it was read from (out/master.mp4, work/draft/draft.mp4, work/voice.wav or a file of the take). */
   source: string;
+  /** What it shows: the take's own audio before a mix exists, then the draft, then the master (older serves: absent,
+   * always the master). */
+  from?: 'source' | 'draft' | 'master';
   duration: number;
   rate: number;
   peaks: [number, number][];

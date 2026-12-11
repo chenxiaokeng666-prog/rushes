@@ -241,6 +241,11 @@ def load(
     for f in reversed(chain):
         data = _read(f)
         if "brand" in data:
+            if not isinstance(data["brand"], str):
+                raise ProfileError(
+                    f"{f.name} has a [brand] table, so it is a brand file, not a profile: point a profile at it with "
+                    f'brand = "{f.name}" and validate that profile (rushes profile validate <profile>)'
+                )
             brand_file = (f.parent / data["brand"]).expanduser().resolve()
         _layer(flat, source, data, str(f))
     if brand_file is not None:
@@ -392,12 +397,6 @@ def validate(prof: Profile) -> list[str]:
         if s not in STAGE_NAMES:
             hint = difflib.get_close_matches(s, STAGE_NAMES, n=1)
             errs.append(f"stages.skip: unknown stage '{s}'" + (f"; did you mean '{hint[0]}'?" if hint else ""))
-    if prof.get("bokeh.enabled") and not prof.get("matte.enabled"):
-        src = prof.source.get("bokeh.enabled", "?")
-        errs.append(
-            f"bokeh.enabled = true needs matte.enabled = true (in {src}): bokeh blurs behind the subject matte, and "
-            "without it every piece would pass through unchanged; set matte.enabled = true or bokeh.enabled = false"
-        )
     if prof.get("shorts.min_s", 0) > prof.get("shorts.max_s", 1e9):
         errs.append("shorts.min_s is larger than shorts.max_s")
     if prof.get("cards.min_s", 0) > prof.get("cards.max_s", 1e9):
@@ -482,7 +481,16 @@ changelog = ["created from {extends}"]
 def known_keys() -> set[str]:
     ks = set(TOP)
     for sec, keys in SPEC.items():
-        ks |= {f"{sec}.{k}" for k in keys}
+        for key, (typ, _desc, extra) in keys.items():
+            # Most object-valued keys are intentional leaf dictionaries (graphics.lower_third,
+            # broll.inserts, ...). A schema object with fixed properties and no dictionary-key
+            # marker is instead a nested profile namespace, such as rushes.main.video_delay_ms.
+            properties = extra.get("properties") if typ == "object" else None
+            dotted = f"{sec}.{key}"
+            if properties and dotted not in _DICT_KEYS:
+                ks |= {f"{dotted}.{child}" for child in properties}
+            else:
+                ks.add(dotted)
     ks |= {f"brand_values.{k}" for k in BRAND}
     return ks
 

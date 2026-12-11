@@ -1,8 +1,10 @@
 // App-wide state: the API client, capabilities, the route (hash based, so serve only needs to serve "/"), toasts.
+import { toast as sonner } from 'svelte-sonner';
 import { ApiError, Client } from './api';
+import { applyTheme, savedTheme, type ThemeName } from './tokens';
 import type { Capabilities } from './types';
 
-export type View = 'takes' | 'run' | 'review' | 'outputs';
+export type View = 'takes' | 'new' | 'run' | 'review' | 'outputs';
 export interface Route {
   view: View;
   take: string | null;
@@ -16,6 +18,7 @@ export function parseHash(hash: string): Route {
   } catch {
     return { view: 'takes', take: null, profile: 'talking-head' };
   }
+  if (parts[0] === 'new') return { view: 'new', take: parts[1] || null, profile: 'talking-head' };
   if (parts[0] === 'take' && parts[1]) {
     const view = parts[3] === 'review' ? 'review' : parts[3] === 'outputs' ? 'outputs' : 'run';
     return { view, take: parts[1], profile: parts[2] || 'talking-head' };
@@ -24,6 +27,7 @@ export function parseHash(hash: string): Route {
 }
 
 export function hashFor(r: Partial<Route>): string {
+  if (r.view === 'new') return r.take ? `#/new/${encodeURIComponent(r.take)}` : '#/new';
   if (!r.take || r.view === 'takes') return '#/';
   return `#/take/${encodeURIComponent(r.take)}/${encodeURIComponent(r.profile ?? 'talking-head')}/${r.view ?? 'run'}`;
 }
@@ -40,11 +44,10 @@ class AppState {
   caps = $state<Capabilities>({ feedback: false, draft: false, open_folder: false, signoff: false });
   capsLoaded = $state(false);
   route = $state<Route>(parseHash(typeof location === 'undefined' ? '' : location.hash));
-  toasts = $state<Toast[]>([]);
+  theme = $state<ThemeName>(typeof localStorage === 'undefined' ? 'dark' : savedTheme());
   sheet = $state(false);
   // Open beside the view on wide screens; on narrower ones (an iPad) it opens as a drawer over the view, closed at first.
   agentOpen = $state(typeof innerWidth !== 'number' || innerWidth >= 1400);
-  private n = 0;
 
   async init(): Promise<void> {
     if (typeof window !== 'undefined') {
@@ -70,12 +73,19 @@ class AppState {
   }
 
   toast(kind: Toast['kind'], text: string, fix?: string): void {
-    const id = ++this.n;
-    this.toasts = [...this.toasts, { id, kind, text, fix }];
-    setTimeout(() => this.dismiss(id), kind === 'error' ? 8000 : 3500);
+    const opts = { description: fix ? `Fix: ${fix}` : undefined, duration: kind === 'error' ? 8000 : 3500 };
+    if (kind === 'error') sonner.error(text, opts);
+    else if (kind === 'ok') sonner.success(text, opts);
+    else sonner(text, opts);
   }
-  dismiss(id: number): void {
-    this.toasts = this.toasts.filter((t) => t.id !== id);
+  setTheme(name: ThemeName): void {
+    this.theme = name;
+    applyTheme(name);
+    try {
+      localStorage.setItem('rushes.theme', name);
+    } catch {
+      /* storage blocked: the choice lasts for this page */
+    }
   }
   error(e: unknown, what: string): void {
     if (e instanceof ApiError) this.toast('error', `${what}: ${e.status === 0 ? 'Rushes is not reachable' : e.message}`, e.fix);

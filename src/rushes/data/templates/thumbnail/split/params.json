@@ -1,8 +1,9 @@
 {
   "name": "thumbnail/split",
   "kind": "thumbnail",
+  "concept": "screen-grid",
   "licence": "Apache-2.0",
-  "description": "The real frame with the speaker on one side, the headline on a dark scrim on the other.",
+  "description": "A large presenter and headline over a zoomed, blurred and dimmed salient card or grid from the real screen.",
   "params": {
     "headline": {
       "type": "string",
@@ -17,26 +18,27 @@
   },
   "layout": {
     "face": {
-      "cx": 0.72,
-      "cy": 0.46,
-      "h": 0.42
+      "cx": 0.34,
+      "cy": 0.56,
+      "h": 0.52
     },
     "text": {
-      "x": 0.05,
-      "y": 0.1,
-      "w": 0.43,
-      "h": 0.66,
-      "max_size": 0.17,
-      "lines": 3,
-      "align": "left",
+      "x": 0.56,
+      "y": 0.08,
+      "w": 0.39,
+      "h": 0.68,
+      "max_size": 0.22,
+      "lines": 2,
+      "align": "right",
       "valign": "center"
     },
     "panel": {
-      "side": "left",
-      "from": 0.36,
-      "to": 0.66
+      "side": "right",
+      "from": 0.42,
+      "to": 0.72
     },
-    "depth": "flat"
+    "depth": "flat",
+    "tuck": 0.3
   },
   "colors": {
     "text": "#ffffff",

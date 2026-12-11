@@ -108,6 +108,7 @@ def test_peaks_cached(served):
     assert r.status_code == 200, r.text[:300]
     d = r.json()["data"]
     assert d["schema"] == "rushes.peaks/1" and d["source"] == "out/master.mp4" and len(d["peaks"]) == 500
+    assert d["from"] == "master"
     assert all(-1 <= lo <= hi <= 1 for lo, hi in d["peaks"]) and max(hi for _, hi in d["peaks"]) > 0.01
     cache = served / "take" / "_rushes" / "talking-head" / "work" / "peaks.json"
     m = cache.stat().st_mtime_ns
@@ -135,6 +136,26 @@ def obs_root(tmp_path):
     return tmp_path / "root"
 
 
+def test_sources_payload_includes_picture_delay_without_http(tmp_path, monkeypatch):
+    from rushes.serve import app
+
+    cam = tmp_path / "cam.mkv"
+    cam.write_bytes(b"video")
+    ingest = tmp_path / "ingest.json"
+    ingest.write_text(
+        json.dumps(
+            {
+                "cam": str(cam),
+                "offsets": {"cam": 0.12},
+                "video_delays": {"cam": {"video_delay_ms": 300, "source": "measured"}},
+            }
+        )
+    )
+    monkeypatch.setattr(app, "_probe", lambda _path: {"duration": 2.0, "width": 320, "height": 180, "fps": 30.0, "audio": 1})
+    row = app._sources([cam], ingest)[0]
+    assert row["offset"] == 0.12 and row["video_delay_ms"] == 300 and row["video_delay_source"] == "measured"
+
+
 def test_sources_roles_before_and_after_ingest(obs_root):
     c = make_client(obs_root)
     t = c.get("/api/takes", headers=AUTH).json()["data"][0]
@@ -147,13 +168,20 @@ def test_sources_roles_before_and_after_ingest(obs_root):
     take = obs_root / "obs-take"
     (work / "ingest.json").write_text(
         json.dumps(
-            {"main": str(take / "program.mkv"), "cam": str(take / "cam.mkv"), "audio_file": None, "offsets": {"cam": 0.12}}
+            {
+                "main": str(take / "program.mkv"),
+                "cam": str(take / "cam.mkv"),
+                "audio_file": None,
+                "offsets": {"cam": 0.12},
+                "video_delays": {"cam": {"video_delay_ms": 300, "source": "measured"}},
+            }
         )
     )
     t = c.get("/api/takes", headers=AUTH).json()["data"][0]
     by = {s["file"]: s for s in t["sources"]}
     assert by["program.mkv"]["role"] == "main" and by["program.mkv"]["from"] == "ingest"
     assert by["cam.mkv"]["role"] == "cam" and by["cam.mkv"]["offset"] == 0.12
+    assert by["cam.mkv"]["video_delay_ms"] == 300 and by["cam.mkv"]["video_delay_source"] == "measured"
     assert by["screen.mkv"]["role"] == "screen" and t["profiles"] == ["screen-tutorial"]
 
 

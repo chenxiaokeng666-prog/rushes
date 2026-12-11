@@ -1,5 +1,5 @@
-// Design tokens: the single source of colour, type, spacing, radii, elevation and motion. A theme is a colour set;
-// everything else is shared. `applyTheme` writes them as CSS custom properties; tests check the contrast pairs.
+// Design tokens: the single source of colour, type, spacing, radii, elevation and motion. A theme is a colour set
+// (black and white: dark by default, light as its mirror); everything else is shared. `applyTheme` writes them as CSS custom properties; tests check the contrast pairs.
 
 export interface Palette {
   bg: string;
@@ -25,80 +25,63 @@ export interface Palette {
   derived: string;
 }
 
-/** Direction C, "Signal" (the owner's pick, called "Guided"): deep indigo, one colour per pipeline layer. */
-export const signal: Palette = {
-  bg: '#0a0c16',
-  surface: '#11142a',
-  raised: '#181c36',
-  hover: '#20254a',
-  line: '#272c4d',
-  text: '#e9ecf8',
-  muted: '#a3a9c6',
-  faint: '#8089ad',
-  accent: '#9d90ff',
-  accentText: '#0a0c16',
-  accentSoft: 'rgba(157, 144, 255, 0.16)',
-  ok: '#9ece6a',
-  warn: '#e0af68',
-  bad: '#f7768e',
-  source: '#7aa2f7',
-  words: '#bb9af7',
-  safety: '#ff7a45',
-  picture: '#2ac3de',
-  gate: '#9ece6a',
-  derived: '#7dcfff',
+/** Dark (the default): near-black surfaces, white text and primary actions. Hierarchy comes from contrast, weight,
+ * size and spacing, never from hue. The only non-neutral colours are a restrained red for errors and destructive
+ * actions and a muted amber for "needs attention"; done reads from an icon and text, so `ok` stays neutral. */
+export const dark: Palette = {
+  bg: '#0a0a0a',
+  surface: '#111111',
+  raised: '#1a1a1a',
+  hover: '#242424',
+  line: '#2a2a2a',
+  text: '#f5f5f5',
+  muted: '#a3a3a3',
+  faint: '#8c8c8c',
+  accent: '#fafafa',
+  accentText: '#0a0a0a',
+  accentSoft: 'rgba(255, 255, 255, 0.08)',
+  ok: '#e5e5e5',
+  warn: '#d4b06a',
+  bad: '#f2726f',
+  // pipeline layers: a grey ramp (the stepper and timeline also label every layer in words)
+  source: '#8c8c8c',
+  words: '#d4d4d4',
+  safety: '#a3a3a3',
+  picture: '#f5f5f5',
+  gate: '#bdbdbd',
+  derived: '#767676',
 };
 
-/** Direction A, "Console": graphite, one azure accent. */
-export const consoleTheme: Palette = {
-  bg: '#0d0e10',
-  surface: '#15171a',
-  raised: '#1c1f23',
-  hover: '#24282d',
-  line: '#2a2e34',
-  text: '#e8eaed',
-  muted: '#a1a7b0',
-  faint: '#868d97',
-  accent: '#4cc2ff',
-  accentText: '#04121c',
-  accentSoft: 'rgba(76, 194, 255, 0.14)',
-  ok: '#3fb950',
-  warn: '#e3b341',
-  bad: '#ff6b61',
-  source: '#8b949e',
-  words: '#7cc4ff',
-  safety: '#ff9b7a',
-  picture: '#4cc2ff',
-  gate: '#3fb950',
-  derived: '#d2a8ff',
+/** Light: the mirror of dark. */
+export const light: Palette = {
+  bg: '#ffffff',
+  surface: '#fafafa',
+  raised: '#f2f2f2',
+  hover: '#e8e8e8',
+  line: '#dcdcdc',
+  text: '#0a0a0a',
+  muted: '#4d4d4d',
+  faint: '#666666',
+  accent: '#0a0a0a',
+  accentText: '#fafafa',
+  accentSoft: 'rgba(0, 0, 0, 0.06)',
+  ok: '#262626',
+  warn: '#7a5a00',
+  bad: '#c0262d',
+  source: '#666666',
+  words: '#262626',
+  safety: '#525252',
+  picture: '#0a0a0a',
+  gate: '#3d3d3d',
+  derived: '#757575',
 };
 
-/** Direction B, "Darkroom": warm black, amber accent. */
-export const darkroom: Palette = {
-  bg: '#110f0d',
-  surface: '#191613',
-  raised: '#221e1a',
-  hover: '#2d2823',
-  line: '#3a332c',
-  text: '#f3ece2',
-  muted: '#b3a99c',
-  faint: '#958b7e',
-  accent: '#f2a84b',
-  accentText: '#1a1209',
-  accentSoft: 'rgba(242, 168, 75, 0.13)',
-  ok: '#8fc79a',
-  warn: '#e0954a',
-  bad: '#ef7b6a',
-  source: '#a39a8e',
-  words: '#d9b98c',
-  safety: '#f0c674',
-  picture: '#7fb8c9',
-  gate: '#8fc79a',
-  derived: '#c9a5e0',
-};
-
-export const THEMES = { signal, console: consoleTheme, darkroom } as const;
+export const THEMES = { dark, light } as const;
 export type ThemeName = keyof typeof THEMES;
+export const DEFAULT_THEME: ThemeName = 'dark';
+
+/** The only tokens allowed a hue (every other token is a neutral grey, r = g = b; a unit test checks it). */
+export const STATUS_HUES = new Set<keyof Palette>(['warn', 'bad']);
 
 export const scale = {
   font: { xs: '11px', sm: '12px', md: '13px', lg: '15px', xl: '18px', '2xl': '24px', '3xl': '32px' },
@@ -151,7 +134,45 @@ export function cssVars(p: Palette): Record<string, string> {
   return v;
 }
 
+/** The names the shadcn-svelte components read (their Tailwind theme maps --color-* to these), from the palette, so
+ * one palette drives both. */
+export function shadcnVars(p: Palette): Record<string, string> {
+  return {
+    '--background': p.bg,
+    '--foreground': p.text,
+    '--card': p.surface,
+    '--card-foreground': p.text,
+    '--popover': p.raised,
+    '--popover-foreground': p.text,
+    '--primary': p.accent,
+    '--primary-foreground': p.accentText,
+    '--secondary': p.raised,
+    '--secondary-foreground': p.text,
+    '--muted': p.raised,
+    '--muted-foreground': p.muted,
+    '--accent': p.hover,
+    '--accent-foreground': p.text,
+    '--destructive': p.bad,
+    '--border': p.line,
+    '--input': p.line,
+    '--ring': p.text,
+  };
+}
+
 export function applyTheme(name: ThemeName, el: HTMLElement = document.documentElement): void {
-  for (const [k, v] of Object.entries(cssVars(THEMES[name]))) el.style.setProperty(k, v);
+  const p = THEMES[name];
+  for (const [k, v] of Object.entries({ ...cssVars(p), ...shadcnVars(p) })) el.style.setProperty(k, v);
   el.dataset.theme = name;
+  el.classList.toggle('dark', name === 'dark');
+  el.style.colorScheme = name;
+}
+
+export function savedTheme(): ThemeName {
+  try {
+    const v = localStorage.getItem('rushes.theme');
+    if (v && v in THEMES) return v as ThemeName;
+  } catch {
+    /* storage blocked: the default */
+  }
+  return DEFAULT_THEME;
 }
