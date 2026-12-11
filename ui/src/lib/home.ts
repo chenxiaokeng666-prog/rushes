@@ -67,6 +67,11 @@ export function fmtBytes(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
 }
 
-export const DOCS_URL = 'https://github.com/jordanallenlewis/rushes/tree/main/docs#readme';
-export const SIGNOFF_DOCS_URL = 'https://github.com/jordanallenlewis/rushes/blob/main/docs/how-to/sign-off.md';
-export const FIRST_VIDEO_URL = 'https://github.com/jordanallenlewis/rushes/blob/main/docs/tutorials/first-video.md';
+declare const __RUSHES_REPO_URL__: string;
+const REPO_URL = typeof __RUSHES_REPO_URL__ === 'string' ? __RUSHES_REPO_URL__ : '';
+const PACKAGE_URL = 'https://pypi.org/project/rushes/';
+const doc = (path: string): string => (REPO_URL ? `${REPO_URL}/blob/main/docs/${path}` : PACKAGE_URL);
+
+export const DOCS_URL = REPO_URL ? `${REPO_URL}/tree/main/docs#readme` : PACKAGE_URL;
+export const SIGNOFF_DOCS_URL = doc('how-to/sign-off.md');
+export const FIRST_VIDEO_URL = doc('tutorials/first-video.md');

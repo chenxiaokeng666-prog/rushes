@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
 
@@ -17,9 +18,24 @@ function neutralSonner(): Plugin {
   };
 }
 
+// The project's source home for the docs links, read from the checkout's origin remote at build time (so no account
+// name lives in the source). RUSHES_REPO_URL overrides it; without either, links go to the package index page.
+function repoUrl(): string {
+  const set = process.env.RUSHES_REPO_URL;
+  if (set) return set.replace(/\/+$/, '');
+  try {
+    const raw = execFileSync('git', ['config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim();
+    const m = raw.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/);
+    return m ? `https://github.com/${m[1]}` : '';
+  } catch {
+    return '';
+  }
+}
+
 // Relative base: the built UI is served by `rushes serve` at its root, and works from any host it is reached on.
 export default defineConfig({
   base: './',
+  define: { __RUSHES_REPO_URL__: JSON.stringify(repoUrl()) },
   plugins: [neutralSonner(), tailwindcss(), svelte()],
   build: { outDir: 'dist', assetsInlineLimit: 0, sourcemap: false, target: 'es2022' },
   server: {
