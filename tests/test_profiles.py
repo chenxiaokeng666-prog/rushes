@@ -271,6 +271,24 @@ def test_loudness_target_from_the_platform_file():
     assert tomllib.loads((P.BUILTIN / "base.toml").read_text())["audio"]["target_lufs"] == "platform"
 
 
+def test_linkedin_platform_preset_loads_and_validates(tmp_path):
+    """platforms = ["linkedin"] loads the built-in preset: LinkedIn's own help page caps a feed video at
+    15 minutes and 4096x2304, 10 fps floor. Nothing LinkedIn does not publish (title/description caps,
+    loudness) is guessed into the file."""
+    (tmp_path / "li.toml").write_text('platforms = ["linkedin"]\n')
+    prof = P.load("li", [str(tmp_path)])
+    assert not P.validate(prof)
+    li = prof.platforms["linkedin"]
+    assert li["max_duration_s"] == 900
+    assert (li["max_width"], li["max_height"]) == (4096, 2304)
+    assert li["min_fps"] == 10 and li["container"] == "mp4"
+    assert "title_max" not in li and "description_max" not in li
+    assert "loudness_reference_lufs" not in li
+    raw = (P.BUILTIN / "platforms" / "linkedin.toml").read_text()
+    assert "linkedin.com/help/linkedin/answer/a548372" in raw
+    assert 'verified = "2026-12-11"' in raw
+
+
 def test_explicit_loudness_wins_over_the_platform(tmp_path):
     assert P.load("short-vertical").get("audio.target_lufs") == -14.0
     prof = P.load("base", overrides=["audio.target_lufs=-16"])
