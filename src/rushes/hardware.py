@@ -835,6 +835,22 @@ def gpu_vram_gb(backend: str) -> float | None:
     return None
 
 
+def gpu_memory_mib(backend: str) -> tuple[int, int] | None:
+    """``(free, total)`` MiB of the GPU a model backend runs on right now (`ort_device`; cuda: nvidia-smi), or None when
+    unknown (CPU, other backends, no tool). Unlike `gpu_vram_gb` this is free memory, which other programs change from
+    moment to moment: a remote worker sizes a job's inference batch with it, never a model choice or a cache key. On a
+    Windows (WDDM) desktop GPU the free figure is what is left after the owner's apps (browser, chat, games). Best
+    effort, never raises."""
+    if model_backend(backend) != "cuda" or not which("nvidia-smi"):
+        return None
+    out = _cmd(["nvidia-smi", "-i", ort_device(backend), "--query-gpu=memory.free,memory.total",
+                "--format=csv,noheader,nounits"], timeout=5)  # fmt: skip
+    vals = re.findall(r"\d+(?:\.\d+)?", out.splitlines()[0] if out.strip() else "")
+    if len(vals) < 2:
+        return None
+    return int(float(vals[0])), int(float(vals[1]))
+
+
 def available_backends(caps: dict) -> list[str]:
     """Model-runtime backends the detected onnxruntime providers offer, best first, CPU last."""
     have = set(caps.get("onnxruntime_providers", []))

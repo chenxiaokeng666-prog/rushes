@@ -487,11 +487,14 @@ class Events:
                 return
             self.emit("gate", stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
 
-    def notice(self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None) -> None:
+    def notice(
+        self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None, stage: str | None = None
+    ) -> None:
         """Something the user should know or fix while the running stage goes on in a degraded way (a missing model):
-        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names."""
+        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names.
+        ``stage`` names the stage when the caller is a thread it started (a remote worker's warning, relayed)."""
         with self._lock:
-            stage = self._current()
+            stage = self._current(stage)
             if stage is None:
                 return
             extra = {"models": list(models)} if models else {}

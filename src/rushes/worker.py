@@ -59,6 +59,7 @@ class JobControl:
     def __init__(self, jid: str, lease_s: float):
         self.jid, self.lease_s = jid, lease_s
         self.deadline = time.monotonic() + lease_s
+        self.renewed = time.monotonic()  # the job's start or its last heartbeat, for the lease-expiry reason
         self.event = threading.Event()
         self.reason = ""
         self.lock = threading.Lock()
@@ -66,7 +67,8 @@ class JobControl:
     def renew(self) -> None:
         with self.lock:
             if not self.event.is_set():
-                self.deadline = time.monotonic() + self.lease_s
+                self.renewed = time.monotonic()
+                self.deadline = self.renewed + self.lease_s
 
     def cancel(self, reason: str) -> None:
         with self.lock:
@@ -110,12 +112,14 @@ class DeviceSessions:
     """One model configuration resident per worker at a time. Jobs whose engine, backend and params match share it
     (a run's pipelined pieces keep overlapping); a job with a different configuration waits until the others finish,
     is told it is queued, and on its turn the previous sessions are released (their CUDA arenas freed) before its own
-    are built. So two configurations never hold device memory at once."""
+    are built. So two configurations never hold device memory at once. When a job ends by cancellation or an error
+    and no other job shares its configuration, the sessions are released too (the GPU goes back to its owner)."""
 
     def __init__(self) -> None:
         self.cv = threading.Condition()
         self.key: tuple | None = None
         self.users = 0
+        self.switching = False  # the previous configuration's sessions are being released: nobody enters meanwhile
 
     @contextlib.contextmanager
     def hold(self, key: tuple, control: "JobControl", log: Callable[[str], None]):  # noqa: ANN206
@@ -123,21 +127,47 @@ class DeviceSessions:
             if self.users and self.key != key:
                 log("queued: the worker's GPU is busy with another model configuration")
                 t0 = time.monotonic()
-                while self.users and self.key != key:
+                while self.switching or (self.users and self.key != key):
                     self.cv.wait(1.0)
                     control.check()
                 log(f"dequeued after {time.monotonic() - t0:.1f} s")
+            while self.switching:  # same configuration as the one being switched to: wait for the release to end
+                self.cv.wait(1.0)
+                control.check()
             switch = self.key is not None and self.key != key
+            self.switching = switch  # the new key is published, but no job enters until the old sessions are gone
             self.key = key
             self.users += 1
-        if switch:
-            release_sessions()
-            _log(f"released model sessions for a new configuration; GPU {_gpu_memory() or 'unknown'}")
+        failed = False
         try:
+            if switch:
+                try:
+                    release_sessions()
+                    _log(f"released model sessions for a new configuration; GPU {_gpu_memory() or 'unknown'}")
+                finally:
+                    with self.cv:
+                        self.switching = False
+                        self.cv.notify_all()
             yield
+        except Exception:
+            failed = True
+            raise
         finally:
             with self.cv:
                 self.users -= 1
+                # A job that ended by cancellation (client request, lease expired, client gone) or an error gives the
+                # device back when it was the last user: the owner's apps get the memory, and a retry builds fresh. A
+                # normal finish keeps the sessions for the run's next piece.
+                release = failed and self.users == 0 and self.key is not None
+                if release:
+                    self.key = None
+                    why = (
+                        f"cancelled ({getattr(control, 'reason', '') or 'client request'})"
+                        if control.event.is_set()
+                        else "failed"
+                    )
+                    release_sessions()
+                    _log(f"released model sessions after a {why} job; GPU {_gpu_memory() or 'unknown'}")
                 self.cv.notify_all()
 
 
@@ -424,7 +454,7 @@ class Worker:
                 self.pending_cancel = {jid: until for jid, until in self.pending_cancel.items() if until > now}
             for control in controls:
                 if control.expired(now):
-                    control.cancel("lease expired")
+                    control.cancel(f"lease expired: no heartbeat for {now - control.renewed:.0f} s")
 
     def _start_job(self, msg: dict) -> JobControl:
         jid = str(msg.get("job") or "")
@@ -547,6 +577,16 @@ class Worker:
                 _log(f"job {control.jid[:8]} {eid}: {text}")
                 emit({"log": text})
 
+            def job_warn(line: object) -> None:
+                """A warning for the client's run events (protocol 3 minor addition: older clients skip the line)."""
+                text = str(line)[:500]
+                _log(f"job {control.jid[:8]} {eid}: WARNING: {text}")
+                emit({"warning": text})
+
+            def job_diagnostics(found: dict) -> None:
+                """What actually ran (the inference batch widths): an optional line older clients skip."""
+                emit({"diagnostics": found})
+
             ctx = EngineCtx(
                 backend=backend,
                 scratch=out,
@@ -555,6 +595,8 @@ class Worker:
                 threads=thread_count(),
                 infer_lock=self.gpu if split else None,
                 cancelled=control.event.is_set,
+                warn=job_warn,
+                diagnostics=job_diagnostics,
             )
             session_key = (eid, backend, json.dumps(params, sort_keys=True, default=str))
             with self.inflight, self.keep_awake(), self.sessions.hold(session_key, control, job_log):
@@ -583,6 +625,8 @@ class Worker:
                                         threads=ctx.threads,
                                         infer_lock=self.gpu,
                                         cancelled=control.event.is_set,
+                                        warn=job_warn,
+                                        diagnostics=job_diagnostics,
                                     )
                                     results.append(eng.run(item, subctx))
                                 res = MatteLowBatchRes(results)
@@ -599,8 +643,10 @@ class Worker:
             wire = encode_value(res, {}, files_root=out)
             shutil.rmtree(inputs, ignore_errors=True)
             return {"ok": True, "job": control.jid, "res": wire}
-        except BaseException:
+        except BaseException as e:
             shutil.rmtree(job, ignore_errors=True)
+            if control.event.is_set() and isinstance(e, EngineError):  # the engine only saw a flag: say who and why
+                raise EngineError("failed", f"worker ended the job: {control.reason or 'client request'}") from e
             raise
         finally:
             self._finish_job(control)
@@ -675,7 +721,10 @@ def _stream_run(worker: Worker, msg: dict, write: Callable[[dict], None]) -> Non
         try:
             result.append(worker.run(msg, lines.put, controls.append))
         except EngineError as e:
-            result.append({"ok": False, "error": {"kind": e.kind, "message": e.message, "fix": e.fix}})
+            err = {"kind": e.kind, "message": e.message, "fix": e.fix}
+            if controls and controls[0].event.is_set() and controls[0].reason.startswith("lease expired"):
+                err["lease_expired"] = True  # optional field: the client may re-lease (older clients ignore it)
+            result.append({"ok": False, "error": err})
         except Exception as e:  # noqa: BLE001
             result.append({"ok": False, "error": {"kind": "failed", "message": f"{type(e).__name__}: {e}"}})
         finally:
