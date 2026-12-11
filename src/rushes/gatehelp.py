@@ -250,6 +250,16 @@ GATE_HELP: dict[str, GateHelp] = {
         "An intro, sting or outro joins with a hard picture jump where a dissolve was asked for.",
         "Keep render.bumper_transition_s above 0 (0.3 s by default) and re-run from render.",
     ),
+    "overlay_geometry_stable": GateHelp(
+        "The camera card changes size or corner too often, or moves without an eased transition.",
+        "Check work/camoverlay.json for the card's moves; keep camoverlay.corner fixed or raise camoverlay.morph_s, "
+        "then re-run from camoverlay.",
+    ),
+    "overlay_alpha_stable": GateHelp(
+        "The cut-out flickers or opens holes in the presenter's foreground (a microphone or arms drop out of the matte).",
+        "Check work/matte.json for the foreground hold; re-run from matte, or use the box card "
+        "(camoverlay.style = rounded) for this take.",
+    ),
     "overlays_not_blank": GateHelp(
         "A graphic shows an empty box (flat, edgeless) at its intro, middle or outro: the card appears before its content.",
         "Hands-off trims the blank head or tail once and re-renders; if it stays blank, check the graphic's source in "
