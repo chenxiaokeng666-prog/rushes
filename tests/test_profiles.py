@@ -130,6 +130,37 @@ def test_extends_chain_and_provenance():
     assert prof.source["audio.true_peak"].endswith("base.toml")
 
 
+@pytest.mark.parametrize(
+    ("keys", "unknown", "hint"),
+    [
+        (["cutt"], "cutt", "did you mean 'cut'?"),
+        (["zzzqqq"], "zzzqqq", "see docs/profile-reference.md"),
+        (["cut", "cut.max_paus", "zzzqqq"], "cut.max_paus", "did you mean 'cut.max_pause'?"),
+    ],
+)
+def test_profile_explain_rejects_unknown_keys(keys, unknown, hint, capsys):
+    from rushes.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        raise SystemExit(main(["profile", "explain", "talking-head", "--keys", *keys]))
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"'{unknown}'" in captured.err
+    assert hint in captured.err
+
+
+@pytest.mark.parametrize("key", ["cut", "cut.max_pause"])
+def test_profile_explain_filters_valid_keys(key, capsys):
+    from rushes.cli import main
+
+    assert main(["profile", "explain", "talking-head", "--keys", key]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows
+    expected = [name for name, _, _ in P.explain(P.load("talking-head")) if name == key or name.startswith(key + ".")]
+    assert [row.split()[0] for row in rows] == expected
+
+
 def test_unknown_key_did_you_mean(tmp_path):
     (tmp_path / "typo.toml").write_text('extends = "talking-head"\n[cut]\nmax_paus = 0.5\n')
     with pytest.raises(P.ProfileError) as e:
