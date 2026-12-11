@@ -262,7 +262,7 @@ rushes profile diff talking-head vlog                       # what differs
 rushes profile validate my-tutorials                        # schema check with did-you-mean for typos
 ```
 
-Platform profiles (`youtube`, `shorts`, `tiktok`, `reels`, `vimeo`) and hardware presets (`cpu`, `nvidia`, `amd`,
+Platform profiles (`youtube`, `shorts`, `tiktok`, `reels`, `vimeo`, `linkedin`) and hardware presets (`cpu`, `nvidia`, `amd`,
 `intel`, `apple`) layer on top. Every key is documented in [docs/profile-reference.md](docs/profile-reference.md);
 the concept is in [docs/profiles.md](docs/profiles.md).
 
