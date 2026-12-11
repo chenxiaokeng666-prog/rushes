@@ -105,6 +105,52 @@ def test_lip_sync_gate_uses_natural_lead_and_two_frame_tolerance(ctx_factory, mo
         assert r.info["lip_sync"]["suggested_override"] == "rushes.cam.video_delay_ms = 400"
 
 
+def test_lip_sync_gate_uses_edl_presenter_when_talking_head_has_no_layout_appearances(tmp_path, monkeypatch):
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages import qa
+
+    measured = {
+        "windows": [{"t": 0, "duration": 8, "lag_frames": -4, "lag_ms": -133, "corr": 0.4, "peak_ratio": 3, "face": 1}],
+        "used": 1,
+        "lag_ms": -133,
+        "spread_frames": 0,
+        "signal": "jawOpen",
+        "low_confidence": False,
+    }
+    seen = {}
+
+    def measure(_master, **kwargs):
+        seen["ranges"] = kwargs["ranges"]
+        return measured
+
+    monkeypatch.setattr("rushes.models.model_path", lambda _name: Path("face-landmarker.task"))
+    monkeypatch.setattr("rushes.sync_probe.measure", measure)
+    profile = load("talking-head", hardware="cpu")
+    ctx = Ctx(take=tmp_path / "take", outdir=tmp_path / "run", profile=profile)
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
+    r._arts |= {
+        "work/edl.json": {
+            "out_fps": 30.0,
+            "runtime": 8.0,
+            "pieces": [{"rush": "main", "src0": 1.0, "src1": 9.0, "out0": 0.0, "out1": 8.0, "f0": 0, "f1": 240}],
+        },
+        "out/master.json": {"intro_frames": 0},
+        "work/layout.json": {"appearances": []},
+        "work/analysis.json": {
+            "rushes": {
+                "main": {
+                    "face_engine": "face/fake",
+                    "faces": [{"t": t, "box": [0.3, 0.1, 0.4, 0.6], "frontal": True} for t in range(1, 9)],
+                }
+            }
+        },
+    }
+    qa.lip_sync_gate(r)
+    assert r.gates["lip_sync"] is True
+    assert seen["ranges"] == [(0.0, 8.0)]
+
+
 # ------------------------------------------------------------------------------------------------ overlays
 
 

@@ -30,6 +30,15 @@ def test_video_offset_combines_audio_sync_and_picture_delay_once():
     assert video_offset_s(ing, "main") == 0.0
 
 
+@pytest.mark.parametrize("fps", [30.0, 30000 / 1001])
+@pytest.mark.parametrize(("delay_ms", "extra"), [(300, 9), (-300, 0)])
+def test_video_delay_tail_clone_covers_positive_shift_at_integer_and_ntsc_rates(fps, delay_ms, extra):
+    from rushes.timeline import video_tail_clone_frames
+
+    ing = {"video_delays": {"main": {"video_delay_ms": delay_ms, "source": "override"}}}
+    assert video_tail_clone_frames(ing, "main", fps) == 2 + extra
+
+
 def _spans(parts: list[tuple[float, float]], start: float) -> list[tuple[float, float]]:
     out, t = [], start
     for gap, dur in parts:

@@ -31,7 +31,7 @@ from ..media import count_frames, output_colour, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render import ff
-from ..timeline import from_dicts, load_pieces, output_fps
+from ..timeline import from_dicts, load_pieces, output_fps, video_tail_clone_frames
 from ..util import log
 from .broll import broll_input, load_spans
 from .matte import _coverage, _has_face, rush_frames
@@ -128,10 +128,11 @@ def blocked_intervals(ctx: Ctx, ing: dict, fps: float, track: dict | None) -> li
         return out
     cam_path, cam_off = placed[0][1], placed[0][2]
     n_rush = rush_frames(cam_path, fps)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
     for p, _, _ in placed:
         if p.frames <= 0:
             continue
-        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps)
+        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps, tail_clone)
         if why is None and _has_face(track, p.src0, p.src1) is False:
             why = "no face in the camera"
         if why:

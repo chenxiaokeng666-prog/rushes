@@ -87,7 +87,7 @@ from ..picture.yuv import (
 )
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
-from ..timeline import load_pieces, output_fps
+from ..timeline import load_pieces, output_fps, video_tail_clone_frames
 from ..util import log
 from .broll import broll_input, load_spans
 from .matte import _coverage, _frame_flags, _has_face, matte_asset, rush_frames
@@ -191,14 +191,27 @@ def _link(src: Path, dst: Path) -> None:
 
 
 # ------------------------------------------------------------------------------------------------- io
-def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[int, int], threads_: int = 1):  # noqa: ANN202
+def _planes(
+    path: Path,
+    f0: int,
+    f1: int,
+    fps: float,
+    lay: Layout,
+    size: tuple[int, int],
+    threads_: int = 1,
+    *,
+    tail_clone: int = TAIL_CLONE,
+):  # noqa: ANN202
     """Stored YUV planes of frames ``[f0, f1)`` of ``path`` conformed to ``fps`` (render's grid, as
     `engines.matte.decode_range`), in ``lay``'s pixel format (no conversion when the file already is)."""
     w, h = size
     ss = max(0.0, f0 / fps - PREROLL_S)
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    vf += (
+        f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={max(0, int(tail_clone))},"
+        f"trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    )
     from ..compute import split  # noqa: PLC0415
 
     dec, filt, enc = split((1, 1, 1), total=threads_)
@@ -352,6 +365,7 @@ def _bokeh_piece(
     work = (min(W, WORK_WIDTH), max(2, round(min(W, WORK_WIDTH) * H / W)))
     grow = grow_for(work[0])
     static, track, s0, t0 = ctx_info["static"], ctx_info["track"], ctx_info["s0"], ctx_info["t0"]
+    tail_clone = int(ctx_info.get("tail_clone", TAIL_CLONE))
     picks = set(np.linspace(0, frames - 1, min(frames, PLATE_SAMPLES)).round().astype(int).tolist())
     gpicks = set(np.linspace(0, frames - 1, min(frames, GRAIN_SAMPLES)).round().astype(int).tolist())
     rgb_of = lambda pl: yuv_to_rgb(*pl, colour.matrix, colour.src_range, lay)  # noqa: E731
@@ -366,7 +380,7 @@ def _bokeh_piece(
     samples, sample_a, sigmas = [], [], []
     src_flicker = _Flicker()
     prev_y = None
-    base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+    base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads, tail_clone=tail_clone)
     for i, (pl, a) in enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads))):
         small, a_s = small_of(pl), resize(a, work)
         if i in picks:
@@ -451,7 +465,7 @@ def _bokeh_piece(
                     halo = halo_deviations(a_s, qa_out), halo_deviations(a_s, qa_src)
                 return i, planes, a_s, bad, halo
 
-            base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+            base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads, tail_clone=tail_clone)
             source = enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads)))
             for i, planes, a_s, counts, halo in ordered_frame_pool(
                 source,
@@ -474,7 +488,7 @@ def _bokeh_piece(
                 proc.stdin.write(join_planes(*planes))
                 n += 1
 
-        base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads)
+        base_frames = _planes(base, b0, b0 + frames, fps, lay, size, base_threads, tail_clone=tail_clone)
         source = [] if fast_static else enumerate(zip(base_frames, read_alpha(alpha, threads_=alpha_threads)))
         for i, (pl, a) in source:
             a_s = resize(a, work)
@@ -590,7 +604,7 @@ def _bokeh_piece(
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"bokeh: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
     os.replace(tmp, dst)
-    changed = _subject_changed(dst, base, b0, frames, fps, alpha, fmt, p, track, t0, budget)
+    changed = _subject_changed(dst, base, b0, frames, fps, alpha, fmt, p, track, t0, budget, tail_clone)
     return {
         "plate": "median" if plate is not None else "fill",
         "grain_sigma": round(sigma, 4),
@@ -619,6 +633,7 @@ def _subject_changed(
     track,
     t0: float,
     threads_: int = 1,
+    tail_clone: int = TAIL_CLONE,
 ) -> int | None:  # noqa: ANN001
     """Stored samples of alpha-1 pixels (outside the face-sharpen ellipse) that differ between the **written** file and
     the base: luma per pixel, chroma per block holding one. 0 means the subject is bit-exact; ``None`` for a ProRes
@@ -630,7 +645,7 @@ def _subject_changed(
 
     out_threads, src_threads, alpha_threads = split((1, 1, 1), total=threads_)
     out = _planes(dst, 0, frames, fps, lay, size, out_threads)
-    src = _planes(base, b0, b0 + frames, fps, lay, size, src_threads)
+    src = _planes(base, b0, b0 + frames, fps, lay, size, src_threads, tail_clone=tail_clone)
     changed = 0
     for i, (po, pb, a) in enumerate(zip(out, src, read_alpha(alpha, raw=True, threads_=alpha_threads))):
         keep = a == 65535
@@ -779,6 +794,7 @@ def bokeh(ctx: Ctx) -> None:
     if vs is None:
         raise StageFailed(f"bokeh: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
     out_fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, role, out_fps)
     n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
     track = ((analysis or {}).get("rushes") or {}).get(role)
@@ -826,7 +842,7 @@ def bokeh(ctx: Ctx) -> None:
             skin_file = _skin_piece(ctx, skin_doc, role, key)
             reason = global_reason
             if reason is None:
-                reason = _coverage(p, raw0, n_rush, role, out_fps) if p.frames > 0 else "empty piece"
+                reason = _coverage(p, raw0, n_rush, role, out_fps, tail_clone) if p.frames > 0 else "empty piece"
             if reason is None and _has_face(track, p.src0, p.src1) is False:
                 reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
             shown = [[max(p.f0, a), min(p.f1, z)] for a, z in visible_ranges if max(p.f0, a) < min(p.f1, z)]
@@ -873,7 +889,7 @@ def bokeh(ctx: Ctx) -> None:
                 bound = ctx.engines.select("depth")
                 rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
             assert alpha is not None
-            dres = bound.run(DepthReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps), ctx)
+            dres = bound.run(DepthReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, tail_clone=tail_clone), ctx)
             if int(dres.frames) != p.frames:
                 raise StageFailed(f"bokeh: depth of piece {key} has {dres.frames} frames; the piece has {p.frames}")
             depth = Path(dres.depth) if dres.depth is not None else None
@@ -904,6 +920,7 @@ def bokeh(ctx: Ctx) -> None:
                     "track": track,
                     "s0": s0,
                     "threads": ctx.compute_threads(),
+                    "tail_clone": tail_clone,
                 }
                 info["t0"] = p.src0
                 with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total,

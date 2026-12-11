@@ -664,6 +664,7 @@ def test_overlay_source_uses_audio_offset_plus_picture_delay(ctx_factory, tmp_pa
     monkeypatch.setattr("rushes.picture.camoverlay.render_run", capture)
     _run(ctx)
     assert runs[0]["sources"][0]["f0"] == round((0.0 + 0.1 + 0.2) * SFPS) == 9
+    assert runs[0]["sources"][0]["tail_clone"] == 2 + 6
 
 
 @ffmpeg_only

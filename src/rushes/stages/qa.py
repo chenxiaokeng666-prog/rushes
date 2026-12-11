@@ -324,6 +324,28 @@ LIP_SYNC_MAX_WINDOW_S = 12.0
 LIP_SYNC_MAX_WINDOWS = 6
 
 
+def edl_presenter_appearances(edl: dict, analysis: dict, fps: float) -> list[dict]:
+    """Full-frame presenter bodies for a single-picture edit, derived from kept main-rush pieces and its face track."""
+    track = ((analysis or {}).get("rushes") or {}).get("main") or {}
+    faces = track.get("faces") or []
+    if not track.get("face_engine") or not faces:
+        return []
+    bodies: list[list[int]] = []
+    for piece in from_dicts(edl.get("pieces") or [], fps):
+        if piece.rush != "main" or piece.frames <= 0:
+            continue
+        inside = [sample for sample in faces if piece.src0 <= float(sample.get("t", -1e30)) < piece.src1]
+        if not inside:
+            inside = [min(faces, key=lambda sample: abs(float(sample.get("t", -1e30)) - (piece.src0 + piece.src1) / 2))]
+        if not any(sample.get("box") is not None for sample in inside):
+            continue
+        if bodies and bodies[-1][1] == piece.f0:
+            bodies[-1][1] = piece.f1
+        else:
+            bodies.append([piece.f0, piece.f1])
+    return [{"body": body} for body in bodies]
+
+
 def lip_sync_ranges(layout: dict, fps: float, master_head_s: float) -> list[tuple[float, float]]:
     """Up to six >=6 s full-frame layout bodies, in master time, each capped at 12 s around its centre."""
     out = []
@@ -345,6 +367,9 @@ def lip_sync_ranges(layout: dict, fps: float, master_head_s: float) -> list[tupl
 def lip_sync_gate(r: QARun) -> None:
     """Probe the master's full-frame camera appearances; skip when no suitable face shot or landmarker exists."""
     layout = r.art("work/layout.json", "layout", {}) or {}
+    if not layout.get("appearances") and r.ctx.p("picture.layout", "single") == "single":
+        analysis = r.art("work/analysis.json", "analysis", {}) or {}
+        layout = {**layout, "appearances": edl_presenter_appearances(r.edl, analysis, r.fps)}
     ranges = lip_sync_ranges(layout, r.fps, master_offset_s(r.edl, r.master_json))
     if not ranges:
         r.info["lip_sync"] = "not checked (no full-frame presenter shot at least 6 s long)"

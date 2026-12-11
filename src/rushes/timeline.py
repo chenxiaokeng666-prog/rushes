@@ -13,11 +13,13 @@ contiguous output interval, because the pieces are adjacent on the output.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 _EPS = 1e-6  # tolerance at piece edges, in seconds (far below one frame)
 _NDIGITS = 6  # output times are stored to the microsecond, so JSON round-trips them exactly
+TAIL_CLONE = 2  # baseline rounding guard past a rush's last conformed frame
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,16 @@ def video_delay_ms(ingest: dict, role: str) -> float:
     """The picture-only delay recorded for ``role``; zero for older ingest artifacts and unmeasured rushes."""
     rec = (ingest.get("video_delays") or {}).get(role) or {}
     return float(rec.get("video_delay_ms") or 0.0)
+
+
+def video_tail_clone_frames(ingest: dict, role: str, fps: float) -> int:
+    """Last-frame clones every picture consumer allows for ``role`` at ``fps``.
+
+    Positive picture delay reads later source frames, including past a recording's nominal end. Keep the baseline
+    rounding guard in addition to the whole shifted-frame span. Negative delay needs no extra tail.
+    """
+    shifted = max(0.0, video_delay_ms(ingest, role)) * float(fps) / 1000.0
+    return TAIL_CLONE + math.ceil(shifted - 1e-9)
 
 
 def video_offset_s(ingest: dict, role: str) -> float:

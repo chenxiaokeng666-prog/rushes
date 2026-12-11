@@ -11,7 +11,8 @@ range changed.
 Contract for range engines:
 
 * the request is a dataclass with ``rush`` (a file), ``f0``/``f1`` (**source** frame indices, end exclusive) and
-  ``fps``; other fields are part of the key (``Path`` fields by a cheap content fingerprint);
+  ``fps``; other fields, including a delay-aware ``tail_clone``, survive overlap padding and are part of the key
+  (``Path`` fields by a cheap content fingerprint);
 * the engine clamps ``f1`` to the end of the rush and reports the frames it produced in ``res.frames``;
 * the result is a dataclass holding its frames in one file (or folder) named by the class variable ``range_field``,
   with ``trim(lead, keep, dst) -> result`` writing frames ``[lead, lead + keep)`` to ``dst``; its other fields are

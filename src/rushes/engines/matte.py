@@ -39,6 +39,7 @@ import numpy as np
 from ..events import tick
 from ..ffpipe import Pipe
 from ..media import cfr_filter, fps_rational, probe, video_stream
+from ..timeline import TAIL_CLONE
 from .face import display_size
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
 
@@ -47,7 +48,6 @@ FEATHER_PX_AT_1080P = 0.8  # Gaussian sigma in px at 1920 px wide; scaled to the
 GUIDED_EPS = 1e-3  # guided filter regularisation on 0..1 luma (smaller follows weaker edges)
 GUIDED_R_DIV = 192  # guided filter radius = low-res width / this (5 px at 1024 wide), at least 2
 OVERLAP_S = 0.5  # temporal context on each side of a piece (warms the temporal filter)
-TAIL_CLONE = 2  # frames cloned past the end of a rush, as render's run_chain (tpad) clones them
 # A post-processing tile whose values span at most this (4 of 65535 levels) is filled with their midpoint instead of
 # computed (`rushes.picture.alpha.MattePost` ``near``): BiRefNet leaves 0-3 levels of noise on the background and inside
 # the subject, so exact constancy alone computes about 3/4 of every 4K frame. Invisible: a 10-bit picture step is 64.
@@ -80,10 +80,11 @@ class MatteReq:
     fps: float
     seed_mask: Path | None = None
     stride: int = 1
+    tail_clone: int = TAIL_CLONE
 
     def engine_cache_material(self) -> dict[str, int]:
         """Output-affecting temporal sampling, folded into local and remote engine fingerprints."""
-        return {"stride": int(self.stride)}
+        return {"stride": int(self.stride), "tail_clone": int(self.tail_clone)}
 
 
 @dataclass(frozen=True)
@@ -201,7 +202,7 @@ def _builtin_seed(req: MatteReq, ctx: EngineCtx, eid: str) -> Path:
                 utilization=ctx.utilization,
             )
             try:
-                res = eng.run(MatteReq(rush=req.rush, f0=req.f0, f1=req.f0 + 1, fps=req.fps), sctx)
+                res = eng.run(MatteReq(rush=req.rush, f0=req.f0, f1=req.f0 + 1, fps=req.fps, tail_clone=req.tail_clone), sctx)
                 first = next(read_alpha(Path(res.alpha)))
             except EngineError as e:
                 tried.append(f"{sid} on {b}: {e.kind}")
@@ -358,18 +359,29 @@ def _finish_proc(proc: Pipe, what: str) -> None:
 
 
 # ------------------------------------------------------------------------------------------------- shared pipeline
-def decode_range(rush: Path, f0: int, f1: int, fps: float, threads_: int | None = None) -> Iterator[np.ndarray]:
+def decode_range(
+    rush: Path,
+    f0: int,
+    f1: int,
+    fps: float,
+    threads_: int | None = None,
+    *,
+    tail_clone: int = TAIL_CLONE,
+) -> Iterator[np.ndarray]:
     """RGB frames ``[f0, f1)`` of ``rush`` conformed to ``fps``, at its display size, exactly as render cuts them.
 
     The conform (`rushes.media.cfr_filter`) runs on the rush's own timestamps from its start, so frame ``k`` is the one
     render's ``run_chain`` takes for index ``k`` (VFR sources and rate changes included): the input seek lands
-    ``PREROLL_S`` before ``f0`` and ``setpts`` adds the seek back. Like render, up to ``TAIL_CLONE`` frames past the
-    end of the rush are clones of its last frame; fewer frames come out only beyond that."""
+    ``PREROLL_S`` before ``f0`` and ``setpts`` adds the seek back. Like render, ``tail_clone`` frames past the end of
+    the rush are clones of its last frame; fewer frames come out only beyond that."""
     w, h = display_size(rush)
     ss = max(0.0, f0 / fps - PREROLL_S)
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    vf += (
+        f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={max(0, int(tail_clone))},"
+        f"trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    )
     from ..compute import split  # noqa: PLC0415
 
     dec, filt, enc = split((1, 1, 1), total=threads(threads_))
@@ -906,7 +918,10 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, size, t, None if stride > 1 else model.pre)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
+        decoded = prefetch(
+            _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads, tail_clone=req.tail_clone), t, "decode"),
+            plan.decode,
+        )
         pres = omap(pool, task, decoded, plan.ahead)
 
         def one(item: tuple) -> tuple:
@@ -1370,7 +1385,9 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     def make_proxy(path: Path, wanted: set[int] | None = None) -> int:
         s = time.perf_counter()
         with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
-            decoded = _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode")
+            decoded = _timed(
+                decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads, tail_clone=req.tail_clone), t, "decode"
+            )
             frames = prefetch((f for i, f in enumerate(decoded) if wanted is None or i in wanted), plan.decode)
             gen = omap(pool, prepped, frames, plan.ahead)
             try:
@@ -1423,7 +1440,12 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
             with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
                 task = _luma_task(lo, None, t)
                 decoded = prefetch(
-                    _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode
+                    _timed(
+                        decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads, tail_clone=req.tail_clone),
+                        t,
+                        "decode",
+                    ),
+                    plan.decode,
                 )
                 source = enumerate(omap(pool, task, decoded, plan.ahead))
                 first = next(source, None)
@@ -1478,7 +1500,10 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, None, t)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
+        decoded = prefetch(
+            _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads, tail_clone=req.tail_clone), t, "decode"),
+            plan.decode,
+        )
         pres = omap(pool, task, decoded, plan.ahead)
         alphas = read_alpha(Path(res.alpha), raw=True, threads_=alpha_threads)
         replacements = read_alpha(Path(adaptive.alpha), raw=True, threads_=alpha_threads) if adaptive is not None else None

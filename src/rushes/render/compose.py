@@ -30,6 +30,7 @@ from ..media import (
 )
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
+from ..timeline import TAIL_CLONE
 from . import ff
 from .camera import Seg, move_filter
 from .windows import Window
@@ -44,6 +45,7 @@ class Source:
     path: str
     start: int
     frames: int
+    tail_clone: int = TAIL_CLONE
 
 
 @dataclass
@@ -83,7 +85,7 @@ class WindowSources:
         for at, s in getattr(self, which) or []:
             a, b = max(f0, at), min(f1, at + s.frames)
             if b > a:
-                out.append(Source(s.path, s.start + (a - at), b - a))
+                out.append(Source(s.path, s.start + (a - at), b - a, s.tail_clone))
         return out
 
 
@@ -165,14 +167,24 @@ def ass_filter(ass: Path, fontsdir: str | None) -> str:
     return f"ass='{_esc(ass)}'" + (f":fontsdir='{_esc(fontsdir)}'" if fontsdir else "")
 
 
-def run_chain(inp: str, start: int, frames: int, fps: float, out: str, colour: Colour | None = None) -> str:
+def run_chain(
+    inp: str,
+    start: int,
+    frames: int,
+    fps: float,
+    out: str,
+    colour: Colour | None = None,
+    *,
+    tail_clone: int = TAIL_CLONE,
+) -> str:
     """``[inp]`` -> exactly ``frames`` frames from index ``start`` of the CFR stream -> ``[out]`` (PTS from 0).
 
-    ``tpad`` clones the last frame (at most 2) so a run that ends on the file's last frame (rounding) is never short;
+    ``tpad`` clones the last frame through the caller's delay-aware tail allowance so a run that ends on or just past
+    the file's last frame is never short;
     ``colour`` tags the frames with the master's colour (and converts full range to limited)."""
     tag = f",{colour.tag()}" if colour else ""
     return (
-        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={min(frames, 2)},"
+        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={max(0, int(tail_clone))},"
         f"trim=start_pts={start}:end_pts={start + frames},setpts=PTS-STARTPTS{tag}[{out}]"
     )
 
@@ -278,7 +290,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         at = lo
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
-            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
+            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col, tail_clone=r.tail_clone))
             g.append(_labels(per_run(at, r.frames) if callable(per_run) else per_run, pfx))
             labels.append(f"[{pfx}out]")
             counts.append(r.frames)

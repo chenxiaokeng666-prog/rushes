@@ -30,6 +30,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..timeline import TAIL_CLONE
 from .face import display_size
 from .matte import _rate, decode_range, read_alpha, write_alpha
 from .ports import EngineCtx, EngineError, Port
@@ -45,6 +46,7 @@ class DepthReq:
     f0: int
     f1: int
     fps: float
+    tail_clone: int = TAIL_CLONE
 
 
 @dataclass(frozen=True)
@@ -224,7 +226,8 @@ def vda_small(req: DepthReq, ctx: EngineCtx) -> DepthRes:
     sess = _session(str(_model()), ctx.backend, thread_count(ctx.threads))
     size = model_size(display_size(req.rush), int(ctx.params.get("vda_short_side") or PARAMS["vda_short_side"]["default"]))
     small: list[np.ndarray] = [
-        np.asarray(Image.fromarray(rgb).resize(size, Image.BILINEAR)) for rgb in decode_range(req.rush, req.f0, req.f1, req.fps)
+        np.asarray(Image.fromarray(rgb).resize(size, Image.BILINEAR))
+        for rgb in decode_range(req.rush, req.f0, req.f1, req.fps, tail_clone=req.tail_clone)
     ]
     if not small:
         raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")

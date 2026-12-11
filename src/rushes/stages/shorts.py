@@ -45,7 +45,7 @@ from ..render.fastpath import cut_chain, delivery_choices, encode, piece_starts
 from ..render.windows import limit_runs, overlay_frames, split_windows
 from ..shorts_layout import caption_band, place_overlays, safe_box
 from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
-from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps, video_offset_s
+from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps, video_offset_s, video_tail_clone_frames
 from ..util import log, norm_words
 from .captions import build_emphasis_subs, build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
 from .cut import out_time
@@ -441,7 +441,14 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     blur = redact_mod.short_graph(fit_boxes, "bin", "bout", *src_size, T0, fit_t1, fps)
     pre = "".join("," + x for x in plan["pre"])
     graph = (  # redaction blurs run on the source frame, before the plan and the fit
-        cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
+        cut_chain(
+            "0:v",
+            piece_starts(sp, fps, main_off),
+            fps,
+            "cut",
+            "m",
+            tail_clone=video_tail_clone_frames(ing, "main", fps),
+        )
         + (f";[cut]{colour.tag()}[bin];{';'.join(blur)};[bout]null{pre}[in];" if blur else f";[cut]{colour.tag()}{pre}[in];")
         + fit_chain(S["fit"], W, H)
     )
@@ -494,6 +501,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     pieces = from_dicts(edl["pieces"], fps)
     colour = output_colour(video_stream(probe(ing["main"])))
     off = video_offset_s(ing, "main")
+    main_tail = video_tail_clone_frames(ing, "main", fps)
     writer = mezzanine_writer(ctx)
     fallback = None
     try:
@@ -508,7 +516,11 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         if b <= a:
             continue
         m = mezz.get(i)
-        src = Source(str(m), a - p.f0, b - a) if m else Source(ing["main"], max(0, round((p.src0 + off) * f)) + a - p.f0, b - a)
+        src = (
+            Source(str(m), a - p.f0, b - a)
+            if m
+            else Source(ing["main"], max(0, round((p.src0 + off) * f)) + a - p.f0, b - a, main_tail)
+        )
         base.append((a - S0, src))
     intro = _intro_run(ctx, edl, S0, S1)
     if intro is not None:
