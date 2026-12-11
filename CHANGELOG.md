@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Community docs: the bug report form asks for the version, `rushes doctor` output, OS/GPU and logs, and questions go to Discussions; SECURITY.md describes private vulnerability reporting and the supported versions; CONTRIBUTING has a tested dev setup and the Conventional Commits rule; a new explanation page compares Rushes with Descript, CapCut, OpusClip and auto-editor; the component pages are regenerated from the registry.
 - Fixed: rendering, B-roll, layout and the audio chain failed with "Option not found" on FFmpeg 8 and newer (current Homebrew and Windows builds), which removed `-filter_complex_script`. Rushes now passes filter graphs with `-/filter_complex` on FFmpeg 7 and newer and keeps the old option for FFmpeg 6.
 - Fixed (Windows): a run could stop with `PermissionError: [WinError 5] Access is denied` when it replaced `state.json` (or another file written atomically) while something was reading it. The replace now retries for about two seconds on Windows.
 - Project status is now stated as pre-alpha: a notice at the top of the README, a `status: pre-alpha` badge, the `Development Status :: 2 - Pre-Alpha` classifier, and the Status and Roadmap pages say 0.x minor releases may break things and 1.0 comes once the pipeline is proven on real videos.

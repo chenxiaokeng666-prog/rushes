@@ -1,6 +1,6 @@
 name: Tool request
 description: Suggest a tool for a stage, or a better pick than the current default
-labels: [tool]
+labels: [area:tools, enhancement]
 body:
   - type: input
     id: stage

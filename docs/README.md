@@ -49,6 +49,7 @@ to look things up, explanations for the reasons.
 | [explanation/matting.md](explanation/matting.md) | Mattes on video: engines, temporal filtering, how stability and halo are judged |
 | [explanation/matting-benchmark.md](explanation/matting-benchmark.md) | A real `rushes bench matte` run: speed, memory, stability and halo per engine |
 | [explanation/agent-sessions.md](explanation/agent-sessions.md) | Spike: your own agent CLI driving Rushes through `rushes mcp` and the `agent` port |
+| [explanation/comparison.md](explanation/comparison.md) | Rushes next to Descript, CapCut, OpusClip and auto-editor: what each does, and what each does better |
 | [profiles.md](profiles.md) | The profile concept: one file per video type, `extends`, brand, platform and hardware layers |
 
 ## Project

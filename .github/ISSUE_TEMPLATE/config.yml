@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Question or idea
+    url: https://github.com/jordanallenlewis/rushes/discussions
+    about: Ask how to do something, show what you made, or float an idea in Discussions before opening an issue.
   - name: Security issue
-    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
-    about: Report vulnerabilities privately via the Security tab, not as an issue.
+    url: https://github.com/jordanallenlewis/rushes/security/advisories/new
+    about: Report vulnerabilities privately, not as an issue.

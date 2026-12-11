@@ -2,14 +2,24 @@
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through this repository's **Security** tab ("Report a vulnerability").
-Do not open a public issue. You will get an acknowledgement within a few days and a fix or a plan as soon as possible.
+Please report vulnerabilities privately with GitHub's private vulnerability reporting:
+the repository's **Security** tab, then "Report a vulnerability". Do not open a public issue, discussion or pull request for a suspected
+vulnerability.
+
+Please include the Rushes version (`rushes --version`), your OS, what you did, what you expected and what happened, and
+a minimal way to reproduce it. You can expect an acknowledgement within a few days, and a fix or a plan as soon as
+possible. We will credit you in the advisory if you want that.
+
+## Supported versions
+
+Rushes is pre-alpha software. Security fixes go to the latest release (and the `main` branch); older releases are not
+patched.
 
 ## Scope
 
 In scope: the Rushes package, its CLI, the publishers (upload privacy handling in particular), the scan stage, the
-remote worker (`python -m rushes.worker`) and the CI workflows. Out of scope: vulnerabilities in third-party tools Rushes calls (report those upstream; we will update
-the pin in `components/registry.yaml`).
+remote worker (`python -m rushes.worker`), `rushes serve` and the CI workflows. Out of scope: vulnerabilities in
+third-party tools Rushes calls (report those upstream; we will update the pin in `components/registry.yaml`).
 
 ## Design notes
 

@@ -2,18 +2,6 @@
 
 Generated from `components/registry.yaml`. Licence tiers: **core** (may be a hard dependency or a called program), **plugin** (opt-in, user-installed, out of process), **reference** (ideas only), **exclude** (not used).
 
-## Playwright (HTML/CSS template render)
-
-- **Tier:** core
-- **Licence:** Apache-2.0
-- **Pinned:** `v1.65.2`  **Update source:** `npm:playwright`
-- **Repo:** https://github.com/microsoft/playwright  **Home:** https://playwright.dev
-- **Install:** `npm i playwright && npx playwright install chromium`
-- **Used by:** thumbnail  **Formats:** all  **Hardware:** cpu
-- **Fallback:** Satori (MPL-2.0, 0.64.3) / Takumi (MIT/Apache) for fixed templates without a browser; HyperFrames still frame
-
-Real-photo cut-out (BiRefNet) + one focal object + <=4 words; layouts live in the user's profile.
-
 ## DeepGaze IIE (saliency)
 
 - **Tier:** plugin (flags: no-licence)

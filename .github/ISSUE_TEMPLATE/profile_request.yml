@@ -1,6 +1,6 @@
 name: Profile request
 description: A video type Rushes should have a built-in profile for
-labels: [profile]
+labels: [area:profiles, enhancement]
 body:
   - type: input
     id: type
