@@ -65,3 +65,43 @@ def test_a_queued_job_can_be_cancelled_while_it_waits():
         pass
     done.set()
     t.join(5)
+
+
+def test_a_same_configuration_job_waits_until_the_switch_has_released_the_old_sessions(monkeypatch):
+    """Review 12-10: the switching job published the new key before releasing the old sessions, so a job with the new
+    configuration could build its session and then have it cleared (or a second one built). The switch is exclusive."""
+    order: list[str] = []
+    releasing = threading.Event()
+
+    def slow_release() -> None:
+        order.append("release start")
+        releasing.set()
+        time.sleep(0.3)
+        order.append("release end")
+
+    monkeypatch.setattr(W, "release_sessions", slow_release)
+    monkeypatch.setattr(W, "_gpu_memory", lambda: "")
+    sessions, a, b = W.DeviceSessions(), ("matte", "cuda", "fp16"), ("matte", "cuda", "fp32")
+    with sessions.hold(a, _Control(), lambda s: None):
+        pass
+    let_go = threading.Event()
+
+    def switching() -> None:
+        with sessions.hold(b, _Control(), lambda s: None):
+            order.append("b1 in")
+            let_go.wait(5)
+
+    def same_key() -> None:
+        with sessions.hold(b, _Control(), lambda s: None):
+            order.append("b2 in")
+
+    t1 = threading.Thread(target=switching)
+    t1.start()
+    assert releasing.wait(5)
+    t2 = threading.Thread(target=same_key)
+    t2.start()
+    t2.join(5)
+    let_go.set()
+    t1.join(5)
+    assert order.index("release end") < order.index("b2 in"), order
+    assert order.count("release start") == 1

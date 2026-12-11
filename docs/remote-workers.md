@@ -227,12 +227,15 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   batch receives several ordered frames per call (`RUSHES_MATTE_BATCH`; otherwise 4 frames by default, 8 on a GPU
   with at least 24 GB). The worker advertises that limit and its frame-memory budget; before a request runs the client
   and worker derive the same effective width from those settings and the resolved model/source geometry. Batch
-  boundaries restart at every piece, including pieces sharing one transport job. The effective width is included in
-  the range-cache engine fingerprint and recorded in `state.json` as `engines[].cache_material.inference_batch`, so
-  different widths never share cached bytes. A fixed-batch ONNX export safely falls back to one-frame calls.
+  boundaries restart at every piece, including pieces sharing one transport job. The batch is a performance setting,
+  not part of the result: CUDA kernels differ per batch shape, so alpha may differ at the ULP level between widths
+  (measured within one 8-bit code), and the range cache treats every width as the same result (it is not in the
+  engine fingerprint). The requested width is recorded in `state.json` as `engines[].cache_material.inference_batch`
+  and the widths the worker actually used as `engines[].worker_inference_batches`, for diagnostics only. Precision,
+  model and stride stay in the key. A fixed-batch ONNX export safely falls back to one-frame calls.
 - **CUDA precision is explicit and guarded.** `matte.params.precision = "auto"` resolves to fp16 on a CUDA worker
   that advertises `onnxconverter-common`, otherwise fp32; the concrete precision and converter version enter the
-  range-cache fingerprint and `state.json` beside `inference_batch`. The worker caches the converted ONNX beside the
+  range-cache fingerprint and are recorded in `state.json`. The worker caches the converted ONNX beside the
   source model by source SHA and converter version. On its first frame it compares fp16 with a low-memory CPU fp32
   reference (avoiding two resident CUDA sessions) and falls back to fp32 CUDA when the mean drift exceeds 0.5/255, the
   99.9th-percentile drift exceeds 4/255, any pixel drifts more than 64/255, or fp16 is not finite. `matte.params.cuda_algo` selects exhaustive or heuristic cuDNN search.
@@ -276,7 +279,8 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   `RUSHES_MATTE_SLOW_SUSTAIN_S` on the worker; the first call at each batch width is warm-up and not counted), the
   worker halves the batch for the rest of the job, down to 1, and sends the warning `matte on the remote GPU slowed
   to X s/frame (likely VRAM pressure: N MiB free); batch 4 -> 2`. Later jobs of the same session keep the smaller
-  batch for 10 minutes. Frames are inferred independently, so the alpha does not depend on the batch.
+  batch for 10 minutes. Each job logs `inference batches used: 4, 2` and sends them to the client for the stage
+  record; the cache key does not change (see above).
 - **Leases and cancellation.** A protocol-3 client gives every job an id and a 90-second lease, renewed every 5
   seconds (a client machine thrashing on memory once delayed its heartbeats past the old 20 s lease and failed a
   matte 135 s into a piece). Heartbeats failing for half the lease log a warning. When the worker ends a job because

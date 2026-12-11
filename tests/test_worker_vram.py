@@ -130,6 +130,7 @@ def test_worker_cancel_releases_sessions_and_a_normal_job_does_not(tmp_path, rel
 S = 48
 FRAME_MIB = 1000
 BATCHES: list[int] = []
+REMOTES: list[rm.RemoteEngine] = []
 SECONDS_PER_FRAME = [0.0]
 
 
@@ -219,6 +220,7 @@ def _remote_and_local(url: str, clip: Path, tmp_path: Path) -> tuple[list[str], 
     eng = _vram_engine()
     warnings: list[str] = []
     remote = rm.RemoteEngine(eng, rm.Client(rm.RemoteConfig(url=url, token=TOKEN)), warn=warnings.append)
+    REMOTES.append(remote)
     req = mt.MatteReq(rush=clip, f0=3, f1=21, fps=30.0)
     logs: list[str] = []
     rctx = EngineCtx("remote:cuda", tmp_path / "r", {"temporal": 0.6}, logs.append)
@@ -276,6 +278,8 @@ def test_a_slow_matte_halves_its_batch_and_keeps_the_alpha(served, clip, tmp_pat
     warnings, logs = _remote_and_local(served, clip, tmp_path)
     assert BATCHES == [4, 4, 2, 2, 2, 1, 1, 1, 1], BATCHES
     slow = [w for w in warnings if "slowed to" in w]
+    assert REMOTES[-1].run_diagnostics() == {"worker_inference_batches": [4, 2, 1]}
+    assert any("inference batches used: 4, 2, 1" in s for s in logs), logs
     assert len(slow) == 2 and "6.0 s/frame" in slow[0] and "900 MiB free" in slow[0] and "batch 4 -> 2" in slow[0]
     assert "batch 2 -> 1" in slow[1]
 

@@ -119,6 +119,7 @@ class DeviceSessions:
         self.cv = threading.Condition()
         self.key: tuple | None = None
         self.users = 0
+        self.switching = False  # the previous configuration's sessions are being released: nobody enters meanwhile
 
     @contextlib.contextmanager
     def hold(self, key: tuple, control: "JobControl", log: Callable[[str], None]):  # noqa: ANN206
@@ -126,18 +127,27 @@ class DeviceSessions:
             if self.users and self.key != key:
                 log("queued: the worker's GPU is busy with another model configuration")
                 t0 = time.monotonic()
-                while self.users and self.key != key:
+                while self.switching or (self.users and self.key != key):
                     self.cv.wait(1.0)
                     control.check()
                 log(f"dequeued after {time.monotonic() - t0:.1f} s")
+            while self.switching:  # same configuration as the one being switched to: wait for the release to end
+                self.cv.wait(1.0)
+                control.check()
             switch = self.key is not None and self.key != key
+            self.switching = switch  # the new key is published, but no job enters until the old sessions are gone
             self.key = key
             self.users += 1
-        if switch:
-            release_sessions()
-            _log(f"released model sessions for a new configuration; GPU {_gpu_memory() or 'unknown'}")
         failed = False
         try:
+            if switch:
+                try:
+                    release_sessions()
+                    _log(f"released model sessions for a new configuration; GPU {_gpu_memory() or 'unknown'}")
+                finally:
+                    with self.cv:
+                        self.switching = False
+                        self.cv.notify_all()
             yield
         except Exception:
             failed = True
@@ -573,6 +583,10 @@ class Worker:
                 _log(f"job {control.jid[:8]} {eid}: WARNING: {text}")
                 emit({"warning": text})
 
+            def job_diagnostics(found: dict) -> None:
+                """What actually ran (the inference batch widths): an optional line older clients skip."""
+                emit({"diagnostics": found})
+
             ctx = EngineCtx(
                 backend=backend,
                 scratch=out,
@@ -582,6 +596,7 @@ class Worker:
                 infer_lock=self.gpu if split else None,
                 cancelled=control.event.is_set,
                 warn=job_warn,
+                diagnostics=job_diagnostics,
             )
             session_key = (eid, backend, json.dumps(params, sort_keys=True, default=str))
             with self.inflight, self.keep_awake(), self.sessions.hold(session_key, control, job_log):
@@ -611,6 +626,7 @@ class Worker:
                                         infer_lock=self.gpu,
                                         cancelled=control.event.is_set,
                                         warn=job_warn,
+                                        diagnostics=job_diagnostics,
                                     )
                                     results.append(eng.run(item, subctx))
                                 res = MatteLowBatchRes(results)

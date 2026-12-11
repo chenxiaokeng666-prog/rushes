@@ -1414,7 +1414,9 @@ def test_real_birefnet_portrait_batch_four_is_reproducible_and_drift_is_within_o
     assert mean_drift <= 0.05, f"mean drift was {mean_drift:.6f} 8-bit code values"
 
 
-def test_remote_birefnet_batch_size_is_in_fingerprint_and_run_record(ctx_factory):
+def test_remote_birefnet_batch_size_is_not_in_fingerprint_but_is_in_run_record(ctx_factory):
+    """The inference batch is a performance setting (review 12-10): batch widths may move alpha by at most about one
+    8-bit code (test_real_birefnet_portrait_batch_four...), and the cache treats them as one result."""
     from rushes.engines import BoundEngine
     from rushes.engines import remote as rm
     from rushes.engines.matte_birefnet import birefnet
@@ -1437,7 +1439,7 @@ def test_remote_birefnet_batch_size_is_in_fingerprint_and_run_record(ctx_factory
 
     four = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(4)), ("remote:cuda",))
     eight = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(8)), ("remote:cuda",))
-    assert four.fingerprint() != eight.fingerprint()
+    assert four.fingerprint() == eight.fingerprint()
     ctx = ctx_factory()
     ctx.stage = "matte"
     four.note_engine(ctx, "remote:cuda")
@@ -1445,7 +1447,7 @@ def test_remote_birefnet_batch_size_is_in_fingerprint_and_run_record(ctx_factory
 
 
 @ffmpeg_only
-def test_remote_birefnet_effective_batch_budget_changes_range_fingerprint_and_record(ctx_factory, tmp_path):
+def test_remote_birefnet_effective_batch_is_recorded_but_keeps_the_range_fingerprint(ctx_factory, tmp_path):
     from rushes.engines import BoundEngine
     from rushes.engines import remote as rm
     from rushes.engines.matte import MATTE_FRAME_BUDGET, MatteReq
@@ -1479,7 +1481,7 @@ def test_remote_birefnet_effective_batch_budget_changes_range_fingerprint_and_re
     assert small_material["inference_batch"] == 1 and normal_material["inference_batch"] == 4
     assert small_material["stride"] == normal_material["stride"] == 1
     assert small_material["precision"] in ("fp16", "fp32") and normal_material["precision"] == small_material["precision"]
-    assert small.fingerprint(ctx=ctx, req=req) != normal.fingerprint(ctx=ctx, req=req)
+    assert small.fingerprint(ctx=ctx, req=req) == normal.fingerprint(ctx=ctx, req=req)  # batch 1 and 4: one key
     normal.note_engine(ctx, "remote:cuda", req)
     recorded = ctx.state["stages"]["matte"]["engines"][0]["cache_material"]
     assert recorded["inference_batch"] == 4 and recorded["stride"] == 1 and recorded["precision"] in ("fp16", "fp32")
@@ -1555,3 +1557,51 @@ def test_scope_counts_camera_bokeh_full_frame_bodies(monkeypatch):
     ranges = M._scope_ranges(ctx, "cam", placed, 30.0, None)
 
     assert [(r["piece"], r["f0"], r["f1"], r["consumers"]) for r in ranges] == [(1, 30, 60, ["bokeh"])]
+
+
+def test_precision_stays_in_the_remote_fingerprint_while_batch_does_not(ctx_factory):
+    from rushes.engines import BoundEngine
+    from rushes.engines import remote as rm
+    from rushes.engines.matte_birefnet import birefnet
+
+    class Client(rm.Client):
+        def __init__(self, material):
+            super().__init__(rm.RemoteConfig("http://worker.invalid"))
+            self.material = material
+
+        def health(self, max_age=float("inf"), *, wait_s=0):
+            m = birefnet.manifest
+            return {"engines": {m.id: {"version": m.version, "backends": ["cuda"], "cache_material": {"cuda": self.material}}}}
+
+    def fp(material):
+        return BoundEngine(rm.RemoteEngine(birefnet, Client(material)), ("remote:cuda",)).fingerprint()
+
+    assert fp({"precision": "fp16", "inference_batch_limit": 1}) == fp({"precision": "fp16", "inference_batch_limit": 4})
+    assert fp({"precision": "fp16", "inference_batch": 1}) == fp({"precision": "fp16", "inference_batch": 4})
+    assert fp({"precision": "fp16", "frame_budget": 1}) == fp({"precision": "fp16", "frame_budget": 2})
+    assert fp({"precision": "fp16"}) != fp({"precision": "fp32"})
+
+
+def test_the_stage_engine_record_keeps_the_worker_batches_used(ctx_factory):
+    from rushes.engines import BoundEngine
+
+    class Eng:
+        class manifest:  # noqa: N801
+            family, id, version, licence, isolation, terms = "matte", "matte/diag", "1", "MIT", "inproc", None
+
+        def __init__(self):
+            self.used = {4}
+
+        def run_diagnostics(self):
+            return {"worker_inference_batches": sorted(self.used, reverse=True)}
+
+    eng = Eng()
+    b = BoundEngine.__new__(BoundEngine)
+    b.engine, b.manifest = eng, Eng.manifest
+    ctx = ctx_factory()
+    ctx.stage = "matte"
+    b.note_engine(ctx, "remote:cuda")
+    eng.used |= {2, 1}
+    b.note_engine(ctx, "remote:cuda")
+    (entry,) = ctx.state["stages"]["matte"]["engines"]
+    assert entry["worker_inference_batches"] == [4, 2, 1]

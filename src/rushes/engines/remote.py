@@ -14,8 +14,9 @@ The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk da
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
     POST   /v1/run   {"rushes_worker": 3, "rushes_worker_minor": 0, "job", "lease_s", ...}
-           -> JSON lines: {"log": "..."}, {"frames": n} (frames done, throttled) and {"warning": "..."} (for the
-              run's warning events; older clients skip both) ...
+           -> JSON lines: {"log": "..."}, {"frames": n} (frames done, throttled), {"warning": "..."} (for the
+              run's warning events) and {"diagnostics": {...}} (what ran, e.g. inference_batches; for the stage
+              record); older clients skip the last three ...
               then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
     POST   /v1/jobs/<job>/heartbeat         -> renew its lease
@@ -83,6 +84,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -428,7 +430,8 @@ class Client:
         self._upload_lock = threading.Lock()
         self._jobs: dict[object, set[str]] = {}
         self._heartbeat_stops: dict[tuple[object, str], threading.Event] = {}
-        self._cancel_reasons: dict[int, str] = {}  # id(owner event) -> why this Rushes cancelled it
+        # owner event -> why this Rushes cancelled it; weak, so an owner that is gone takes its reason with it
+        self._cancel_reasons: weakref.WeakKeyDictionary[threading.Event, str] = weakref.WeakKeyDictionary()
         self._unowned_jobs = object()
         self._unknown_cache_nonce = uuid.uuid4().hex
         self._jobs_lock = threading.Lock()
@@ -445,13 +448,14 @@ class Client:
         state["_upload_locks"] = {}
         state["_jobs"] = {}
         state["_heartbeat_stops"] = {}
-        state["_cancel_reasons"] = {}
+        state.pop("_cancel_reasons", None)  # not picklable; rebuilt empty by __setstate__
         state["_unowned_jobs"] = object()
         state["_unknown_cache_nonce"] = uuid.uuid4().hex
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self._cancel_reasons = weakref.WeakKeyDictionary()
         self._upload_lock = threading.Lock()
         self._jobs_lock = threading.Lock()
 
@@ -750,6 +754,10 @@ class Client:
                 return False
             raise
 
+    def forget_blob(self, sha: str) -> None:
+        """Stop trusting that the worker has ``sha`` (the next `has_blob` asks it again)."""
+        self._have.discard(sha)
+
     def put_blob(self, sha: str, path: Path) -> None:
         with self._upload_lock:
             lock = self._upload_locks.setdefault(sha, threading.Lock())
@@ -779,6 +787,7 @@ class Client:
         on_utilization: Callable[[str, dict], None] | None = None,
         cancelled: threading.Event | None = None,
         on_warning: Callable[[str], None] | None = None,
+        on_diagnostics: Callable[[dict], None] | None = None,
     ) -> dict:
         job = str(msg.get("job") or "")
         leased = bool(re.fullmatch(r"[0-9a-f]{32}", job)) and _number(msg.get("lease_s"))
@@ -836,6 +845,9 @@ class Client:
                                 on_warning(text)
                             else:
                                 on_log(f"warning: {text}")
+                        elif isinstance(obj.get("diagnostics"), dict):
+                            if on_diagnostics is not None:
+                                on_diagnostics(obj["diagnostics"])
                         elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
                             tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
                         elif isinstance(obj.get("utilization"), dict) and on_utilization is not None:
@@ -872,7 +884,7 @@ class Client:
                     self.cancel_job(job)
 
     def _cancelled_here(self, cancelled: threading.Event | None, detail: str) -> EngineError:
-        why = self._cancel_reasons.get(id(cancelled), "the run was cancelled")
+        why = self._cancel_reasons.get(cancelled, "the run was cancelled") if cancelled is not None else "the run was cancelled"
         return EngineError("failed", redact_url(f"cancelled by this Rushes ({why}): {detail}"))
 
     def _discard_job(self, owner: object, job: str) -> None:
@@ -933,7 +945,7 @@ class Client:
         owner = cancelled if cancelled is not None else self._unowned_jobs
         with self._jobs_lock:
             if cancelled is not None:
-                self._cancel_reasons.setdefault(id(cancelled), reason)
+                self._cancel_reasons.setdefault(cancelled, reason)
                 cancelled.set()
             jobs = list(self._jobs.get(owner, ()))
             for job in jobs:
@@ -1197,10 +1209,20 @@ class RemoteEngine:
         self.policy = policy or BusyPolicy(mode="fallback")
         self.notify = notify or (lambda s: None)
         self.warn = warn or (lambda s: None)
+        self._batches: set[int] = set()  # inference batch widths the worker actually used (diagnostics only)
         self.local = tuple(local)
         self._tiny_lock = threading.Condition()
         self._tiny_pending: dict[tuple, list[_TinyCall]] = {}
         self._cancelled = threading.Event()
+
+    def _on_diagnostics(self, found: dict) -> None:
+        batches = found.get("inference_batches")
+        if isinstance(batches, list):
+            self._batches.update(b for b in batches if isinstance(b, int) and not isinstance(b, bool) and 0 < b <= 32)
+
+    def run_diagnostics(self) -> dict[str, Any]:
+        """For the stage's engine record (`BoundEngine.note_engine`): the worker's inference batch widths so far."""
+        return {"worker_inference_batches": sorted(self._batches, reverse=True)} if self._batches else {}
 
     def cancel_all(self, reason: str = "the run was cancelled") -> None:
         """Stop this wrapper's current and not-yet-posted jobs, including a call still uploading its blobs."""
@@ -1381,14 +1403,22 @@ class RemoteEngine:
         m = self.manifest
         blobs: dict[str, Path] = {}
         wire = encode_value(req, blobs)
-        t0 = time.perf_counter()
-        for sha, path in blobs.items():
-            if not self.client.has_blob(sha):
-                ctx.log(redact_url(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker"))
-                self.client.put_blob(sha, path)
-            self._check_cancelled(ctx)
-        if timings is not None:
-            timings.add("upload", time.perf_counter() - t0)
+
+        def upload(recheck: bool) -> None:
+            """Every input on the worker. ``recheck`` (a re-lease): ask the worker again instead of trusting the memo,
+            because it may have evicted a blob once the expired job's links were removed."""
+            t0 = time.perf_counter()
+            for sha, path in blobs.items():
+                if recheck:
+                    self.client.forget_blob(sha)
+                if not self.client.has_blob(sha):
+                    ctx.log(redact_url(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker"))
+                    self.client.put_blob(sha, path)
+                self._check_cancelled(ctx)
+            if timings is not None:
+                timings.add("upload", time.perf_counter() - t0)
+
+        upload(False)
         msg = {
             "rushes_worker": PROTOCOL,
             "rushes_worker_minor": PROTOCOL_MINOR,
@@ -1409,6 +1439,7 @@ class RemoteEngine:
             self.warn(s)
 
         run_kw["on_warning"] = on_warning
+        run_kw["on_diagnostics"] = self._on_diagnostics
         for attempt in range(LEASE_RETRIES + 1):
             requested_job = uuid.uuid4().hex
             msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
@@ -1423,6 +1454,7 @@ class RemoteEngine:
                 on_warning(
                     f"{e.message.removeprefix('remote worker: ')}; leasing it again (retry {attempt + 1} of {LEASE_RETRIES})"
                 )
+                upload(True)
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")

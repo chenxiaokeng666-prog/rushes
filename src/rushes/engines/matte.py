@@ -1197,7 +1197,8 @@ def matte_effective_batch(
 # An inference batch that no longer fits does not fail on Windows (WDDM), it spills into shared system memory and
 # crawls: BiRefNet portrait fp16 at batch 4 ran at about 26 s a frame instead of about 1.5 s with 15.8 of 16 GB used.
 # So the worker sizes the batch to the memory free when a job starts, and shrinks it when inference slows to a crawl.
-# Neither changes the alpha: every frame is inferred on its own, a batch only groups the calls.
+# The batch is a performance setting (`ports.PERFORMANCE_MATERIAL`): alpha may differ at the ULP level between widths,
+# and the range cache treats them as the same result; the widths used are recorded for diagnostics only.
 VRAM_MARGIN_MIB = 1024  # kept free beside the planned batch: cuDNN workspaces, arena rounding, the desktop's next tab
 SLOW_S_PER_FRAME = 5.0  # throughput floor: slower than this per frame (RUSHES_MATTE_SLOW_S_PER_FRAME) ...
 SLOW_SUSTAIN_S = 30.0  # ... for this long (RUSHES_MATTE_SLOW_SUSTAIN_S) halves the batch, down to 1
@@ -1342,6 +1343,7 @@ def _run_matte_low_many(
     lift = _lift(model, lo)
     combined = ctx.scratch / ("alpha-lo.mkv" if len(requests) == 1 else "alpha-lo-all.mkv")
     counts = [0] * len(requests)
+    widths: set[int] = set()  # the batch widths inference actually used (it may shrink mid-job)
     with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
 
         def pre(item: tuple[int, np.ndarray]) -> tuple[int, object]:
@@ -1375,6 +1377,7 @@ def _run_matte_low_many(
 
             def inferred(xs: list[object]) -> Iterator[object]:
                 nonlocal width, slow_since, warm
+                widths.add(width)
                 _cancelled(ctx)
                 s = time.perf_counter()
                 gate = ctx.infer_lock if ctx.infer_lock is not None else nullcontext()
@@ -1429,6 +1432,11 @@ def _run_matte_low_many(
         if count == 0:
             raise EngineError("bad_input", f"{Path(req.proxy).name} has no frames")
     ctx.log(t.line(n, time.perf_counter() - t0))
+    used = sorted(widths, reverse=True)
+    if model.batch is not None and used:  # diagnostics only: the batch is not part of the result's cache key
+        ctx.log(f"inference batches used: {', '.join(map(str, used))}")
+        if ctx.diagnostics is not None:
+            ctx.diagnostics({"inference_batches": used})
     if len(requests) == 1:
         return [MatteLowRes(alpha=combined, frames=n)]
     alphas = read_alpha(combined, raw=True, threads_=decode_threads)

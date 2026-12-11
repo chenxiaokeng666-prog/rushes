@@ -3,8 +3,10 @@ cancel this Rushes made is not, and every error says which side ended the job an
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -152,3 +154,89 @@ def test_the_worker_names_its_side_and_reason(served):
     worker.cancel_job("e" * 32, "client disconnected")
     t.join(5)
     assert errors and errors[0].message == "worker ended the job: client disconnected"
+
+
+@dataclasses.dataclass(frozen=True)
+class FileReq:
+    src: Path
+
+
+EVICT: list[Worker] = []
+if "fake/lease-file" not in PORTS["fake"].engines():
+
+    @PORTS["fake"].engine("fake/lease-file", licence="MIT", backends=("cuda",), params={}, version="1")
+    def _file(req: FileReq, ctx: EngineCtx) -> FakeRes:
+        RUNS.append(ctx.backend)
+        data = Path(req.src).read_bytes()
+        end = time.monotonic() + RUN_FOR_S[0]
+        while time.monotonic() < end:
+            if ctx.cancelled():
+                for w in EVICT:  # the worker evicts the blob once the expired job's links are gone
+                    for blob in (w.root / "blobs").iterdir():
+                        blob.unlink()
+                raise EngineError("failed", "cancelled")
+            time.sleep(0.02)
+        return FakeRes(True, len(data), ctx.backend)
+
+
+def test_a_re_lease_uploads_again_a_blob_the_worker_evicted(tmp_path, monkeypatch):
+    """Review 12-10: the retry must not trust the client's memo of uploaded blobs."""
+    RUNS.clear()
+    RUN_FOR_S[0] = 3.0
+    worker = Worker(
+        token=TOKEN,
+        root=tmp_path / "worker",
+        engines=["fake/lease-file"],
+        type_prefixes=("rushes.", "tests.", "test_worker_lease"),
+    )
+    EVICT[:] = [worker]
+    server = make_server(worker, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        src = tmp_path / "in.bin"
+        src.write_bytes(b"x" * 1000)
+        eng = PORTS["fake"].engines()["fake/lease-file"]
+        client = rm.Client(
+            rm.RemoteConfig(url=f"http://127.0.0.1:{server.server_address[1]}", token=TOKEN, lease_s=2.0, heartbeat_s=0.2)
+        )
+        warnings: list[str] = []
+        remote = rm.RemoteEngine(eng, client, warn=warnings.append)
+        real = rm.Client.heartbeat_job
+        first: list[str] = []
+
+        def heartbeat(self, job):  # noqa: ANN001, ANN202
+            if not first or first[0] == job:
+                first[:1] = [job]
+                raise EngineError("unavailable", "timed out")
+            EVICT.clear()  # the second job keeps its blob
+            return real(self, job)
+
+        monkeypatch.setattr(rm.Client, "heartbeat_job", heartbeat)
+        res = remote.run(FileReq(src), _ctx(tmp_path, []))
+        assert res.ok and res.value == 1000 and len(RUNS) == 2
+    finally:
+        EVICT.clear()
+        server.shutdown()
+        server.server_close()
+
+
+def test_cancel_reasons_do_not_outlive_their_owner():
+    import gc
+
+    client = rm.Client(rm.RemoteConfig("http://worker.invalid"))
+    owner = threading.Event()
+    client.cancel_all(owner, "first reason")
+    assert len(client._cancel_reasons) == 1
+    del owner
+    gc.collect()
+    assert len(client._cancel_reasons) == 0
+
+
+def test_a_client_with_cancel_reasons_still_pickles_for_a_spawned_process():
+    import pickle
+
+    client = rm.Client(rm.RemoteConfig("http://worker.invalid"))
+    owner = threading.Event()
+    client.cancel_all(owner, "why")
+    copy = pickle.loads(pickle.dumps(client))
+    assert len(copy._cancel_reasons) == 0 and copy._cancelled_here(owner, "x").message.startswith("cancelled by this Rushes")
