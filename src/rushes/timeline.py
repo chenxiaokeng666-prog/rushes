@@ -13,11 +13,13 @@ contiguous output interval, because the pieces are adjacent on the output.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 _EPS = 1e-6  # tolerance at piece edges, in seconds (far below one frame)
 _NDIGITS = 6  # output times are stored to the microsecond, so JSON round-trips them exactly
+TAIL_CLONE = 2  # baseline rounding guard past a rush's last conformed frame
 
 
 @dataclass(frozen=True)
@@ -175,11 +177,38 @@ def from_dicts(pieces: list[dict], fps: float = 30.0) -> list[Piece]:
     ]
 
 
+def video_delay_ms(ingest: dict, role: str) -> float:
+    """The picture-only delay recorded for ``role``; zero for older ingest artifacts and unmeasured rushes."""
+    rec = (ingest.get("video_delays") or {}).get(role) or {}
+    return float(rec.get("video_delay_ms") or 0.0)
+
+
+def video_tail_clone_frames(ingest: dict, role: str, fps: float) -> int:
+    """Last-frame clones every picture consumer allows for ``role`` at ``fps``.
+
+    Positive picture delay reads later source frames, including past a recording's nominal end. Keep the baseline
+    rounding guard in addition to the whole shifted-frame span. Negative delay needs no extra tail.
+    """
+    shifted = max(0.0, video_delay_ms(ingest, role)) * float(fps) / 1000.0
+    return TAIL_CLONE + math.ceil(shifted - 1e-9)
+
+
+def video_offset_s(ingest: dict, role: str) -> float:
+    """Rush VIDEO time for Take time ``t`` is ``t + video_offset_s(ingest, role)``.
+
+    This is the only combination point: ingest's cross-correlated offset keeps every stream on the master audio clock,
+    then the picture-only delay selects the rush frame whose mouth belongs at that Take time. Audio callers continue
+    to read ``ingest["offsets"][role]`` directly.
+    """
+    audio_offset = float((ingest.get("offsets") or {}).get(role, 0.0) or 0.0)
+    return audio_offset + video_delay_ms(ingest, role) / 1000.0
+
+
 def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # noqa: ANN001
-    """The EDL's pieces as seen from one rush: ``(piece, rush file, sync offset)`` per piece, in output order.
+    """The EDL's pieces as seen from one rush: ``(piece, rush file, video offset)`` per piece, in output order.
 
     ``role`` is an ingest role ("main", "cam"). The piece keeps its Take-time ``src0``/``src1`` and output frames; the
-    rush time of a Take instant ``t`` is ``t + offset`` (ingest's sync offset for that role). Source frame ranges for
+    VIDEO time of a Take instant ``t`` is ``t + offset`` (audio sync plus that role's picture-only delay). Source ranges for
     range engines come from ``rushes.range_cache.piece_range(piece, fps, out_fps, offset=offset)``. Every picture
     stage maps pieces to rushes through here."""
     from .artifacts import read_artifact  # noqa: PLC0415
@@ -190,6 +219,6 @@ def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # 
     if not ing.get(role):
         raise RushesError("stage_failed", f"the take has no {role} rush", fix="check ingest.json (ingest.main / ingest.cam)")
     rush = Path(ing[role])
-    offset = float((ing.get("offsets") or {}).get(role, 0.0) or 0.0)
+    offset = video_offset_s(ing, role)
     fps = output_fps(edl, ing)
     return [(p, rush, offset) for p in from_dicts(edl["pieces"], fps)]

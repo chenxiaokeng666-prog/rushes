@@ -109,6 +109,8 @@ export interface Source {
   size?: number | null;
   audio?: number | null;
   offset?: number | null;
+  video_delay_ms?: number | null;
+  video_delay_source?: 'measured' | 'override' | 'none';
 }
 
 export type RunState = 'running' | 'paused' | 'done' | 'failed' | 'cancelled';

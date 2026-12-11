@@ -44,7 +44,7 @@ from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render.camera import cover_region
 from ..render.moves_io import load_segments, moves_input
-from ..timeline import load_pieces, output_fps
+from ..timeline import TAIL_CLONE, load_pieces, output_fps, video_tail_clone_frames
 from ..util import log
 from .broll import broll_input, load_spans
 from .layout import layout_input
@@ -295,9 +295,10 @@ def planned_matte_ranges(ctx: Ctx, role: str, placed: list, fps: float) -> list[
             return []
         cam_path, cam_off = placed[0][1], placed[0][2]
         n_rush = rush_frames(cam_path, fps)
+        tail_clone = video_tail_clone_frames(ing, role, fps)
         drawn = []
         for k, (p, _, _) in enumerate(placed):
-            why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, role, fps) if p.frames > 0 else "empty"
+            why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, role, fps, tail_clone) if p.frames > 0 else "empty"
             if why is None and _has_face(track, p.src0, p.src1) is False:
                 why = "no face"
             if why is None:
@@ -453,6 +454,7 @@ def camoverlay(ctx: Ctx) -> None:
         raise StageFailed(f"camoverlay: {cam_path.name} has no video stream", fix="check the camera file; re-run ingest")
     col = output_colour(vs)
     fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, role, fps)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     src_w, src_h = display_size(cam_path)
     n_rush = rush_frames(cam_path, fps)
@@ -469,7 +471,7 @@ def camoverlay(ctx: Ctx) -> None:
     for k, (p, _, _) in enumerate(placed):
         key = f"{k:04d}"
         raw0 = round((p.src0 + cam_off) * fps)
-        reason = _coverage(p, raw0, n_rush, role, fps) if p.frames > 0 else "empty piece"
+        reason = _coverage(p, raw0, n_rush, role, fps, tail_clone) if p.frames > 0 else "empty piece"
         if reason is None and _has_face(track, p.src0, p.src1) is False:
             reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
         if reason:
@@ -486,6 +488,7 @@ def camoverlay(ctx: Ctx) -> None:
             "frames": p.frames,
             "matrix": col.matrix,
             "range": col.src_range,
+            "tail_clone": TAIL_CLONE if retouched is not None else tail_clone,
         }
         rec: dict = {"frames": p.frames}
         rec["src"] = src
@@ -680,7 +683,7 @@ def camoverlay(ctx: Ctx) -> None:
             geo_card = {"style": s, "crop": list(geo[s]["crop"]), "rect": [x, y, w, h], "shadow": bool(cfg.get("shadow", True))}
             cards_end[z], cards_start[a] = geo_card, geo_card
             log(f"camoverlay: {oid} {out0:.2f}-{out1:.2f} s {s} {side} ({z - a} frames)")
-    morphs = _morphs(ctx, morph, lay, cards_end, cards_start, placed, fps, (W, H), out_dir)
+    morphs = _morphs(ctx, morph, lay, cards_end, cards_start, placed, fps, (W, H), out_dir, tail_clone=tail_clone)
     for r in recs.values():
         r.pop("src", None)
     doc = {
@@ -727,6 +730,7 @@ def _morphs(
     fps: float,
     size: tuple,
     out_dir: Path,
+    tail_clone: int = TAIL_CLONE,
 ) -> list[dict]:
     """The transitions into and out of each face beat the layout stage handed over (``transition = camoverlay``): the
     card next to it grows into the full frame (or shrinks back), or, with no card shown there, the face fades in."""
@@ -755,6 +759,7 @@ def _morphs(
                         "frames": zz - aa,
                         "matrix": col.matrix,
                         "range": col.src_range,
+                        "tail_clone": TAIL_CLONE if retouched is not None else tail_clone,
                     }
                     covered.append((aa, zz, src))
             # An after-hook intro is a deliberate hole between EDL pieces.  The layout solver's sentence-sized beat
@@ -847,6 +852,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
         raise StageFailed(f"camoverlay: {main_path.name} has no video stream", fix="check the main file; re-run ingest")
     col = output_colour(vs)
     fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, role, fps)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     track = ((_read(ctx, "analysis") or {}).get("rushes") or {}).get(role)
     has_track = bool(track and track.get("face_engine"))
@@ -877,6 +883,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
                 "frames": z - a,
                 "matrix": col.matrix,
                 "range": col.src_range,
+                "tail_clone": TAIL_CLONE if retouched is not None else tail_clone,
             }
             if a in cut_cards.get(str(b["id"]), ()) and srcs:  # a covered cut: the card dissolves it like the base would
                 src["dissolve"] = True

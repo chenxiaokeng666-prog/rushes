@@ -59,7 +59,7 @@ from ..picture.skin import (
 )
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
-from ..timeline import load_pieces, output_fps
+from ..timeline import load_pieces, output_fps, video_tail_clone_frames
 from ..util import fhash, log
 from .matte import _coverage, _has_face, rush_frames
 
@@ -248,13 +248,16 @@ def _plane_shapes(ypix: str, size: tuple[int, int]) -> list[tuple[int, int]]:
     return [(h, w), c, c]
 
 
-def _vf(rush_fps: float, f0: int, f1: int, convert: str) -> tuple[list[str], str]:
+def _vf(rush_fps: float, f0: int, f1: int, convert: str, *, tail_clone: int = TAIL_CLONE) -> tuple[list[str], str]:
     """Seek arguments and the conform filter for frames ``[f0, f1)`` (render's grid, as `engines.matte.decode_range`),
     ending in ``convert``."""
     ss = max(0.0, f0 / rush_fps - PREROLL_S)
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-    vf += f"{cfr_filter(rush_fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS,"
+    vf += (
+        f"{cfr_filter(rush_fps)},tpad=stop_mode=clone:stop={max(0, int(tail_clone))},"
+        f"trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS,"
+    )
     return seek, vf + convert
 
 
@@ -280,11 +283,22 @@ def _read(cmd: list[str], n: int, what: str):  # noqa: ANN202
                     log(f"skin: decode of {what}: {msg[-300:]}")
 
 
-def _decode(rush: Path, f0: int, f1: int, fps: float, colour, pix: str, size: tuple[int, int], threads_: int = 1):  # noqa: ANN001, ANN202
+def _decode(
+    rush: Path,
+    f0: int,
+    f1: int,
+    fps: float,
+    colour,
+    pix: str,
+    size: tuple[int, int],
+    threads_: int = 1,
+    *,
+    tail_clone: int = TAIL_CLONE,
+):  # noqa: ANN001, ANN202
     """RGB frames ``[f0, f1)`` of the rush conformed to ``fps``, converted with the source's matrix and range and the
     accurate flags (what the mask and the retouch see)."""
     w, h = size
-    seek, vf = _vf(fps, f0, f1, rgb_in_filter(colour.matrix, colour.src_range, pix))
+    seek, vf = _vf(fps, f0, f1, rgb_in_filter(colour.matrix, colour.src_range, pix), tail_clone=tail_clone)
     from ..compute import split  # noqa: PLC0415
 
     dec, filt, enc = split((1, 1, 1), total=threads_)
@@ -312,7 +326,18 @@ def _frame_bytes(ypix: str, size: tuple[int, int]) -> int:
     return sum(h * w for h, w in _plane_shapes(ypix, size)) * (2 if depth > 8 else 1)
 
 
-def _decode_yuv(src: Path, f0: int, f1: int, fps: float | None, colour, ypix: str, size: tuple[int, int], threads_: int = 1):  # noqa: ANN001, ANN202
+def _decode_yuv(
+    src: Path,
+    f0: int,
+    f1: int,
+    fps: float | None,
+    colour,
+    ypix: str,
+    size: tuple[int, int],
+    threads_: int = 1,
+    *,
+    tail_clone: int = TAIL_CLONE,
+):  # noqa: ANN001, ANN202
     """YUV planes of frames ``[f0, f1)``: of the rush through the same conform as `_decode` (``fps`` given), or of a
     written piece as stored (``fps`` None). Planar ``yuv_layout(ypix)``, range kept (no matrix step)."""
     planar = yuv_layout(ypix)[0]
@@ -325,7 +350,7 @@ def _decode_yuv(src: Path, f0: int, f1: int, fps: float | None, colour, ypix: st
         cmd += ["-filter_threads", str(filt), "-fps_mode", "passthrough", "-threads", str(enc)]
         cmd += ["-f", "rawvideo", "-pix_fmt", planar, "-"]
     else:
-        seek, vf = _vf(fps, f0, f1, keep)
+        seek, vf = _vf(fps, f0, f1, keep, tail_clone=tail_clone)
         cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), *seek, "-i", str(src)]
         cmd += ["-map", "0:v:0", "-an", "-filter_threads", str(filt), "-vf", vf, "-fps_mode", "passthrough"]
         cmd += ["-frames:v", str(f1 - f0), "-threads", str(enc), "-f", "rawvideo", "-"]
@@ -408,7 +433,15 @@ def splice(
 
 
 def _outside_changed(
-    written: Path, rush: Path, s0: int, frames: int, fps: float, fmt: dict, keeps: list, threads_: int = 1
+    written: Path,
+    rush: Path,
+    s0: int,
+    frames: int,
+    fps: float,
+    fmt: dict,
+    keeps: list,
+    threads_: int = 1,
+    tail_clone: int = TAIL_CLONE,
 ) -> int:
     """Samples of the written piece, decoded, that differ from the source decode where the splice kept the source
     (everywhere on frames without a change; outside the grown mask on the others)."""
@@ -419,7 +452,7 @@ def _outside_changed(
     bad = n = 0
     pairs = zip(
         _decode_yuv(written, 0, frames, None, colour, ypix, size, written_threads),
-        _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, source_threads),
+        _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, source_threads, tail_clone=tail_clone),
     )
     for (a, b), keep in zip(pairs, keeps, strict=False):
         n += 1
@@ -549,6 +582,7 @@ def _retouch_piece(
     fmt: dict,
     workers: int | None = None,
     matte: Path | None = None,
+    tail_clone: int = TAIL_CLONE,
 ) -> dict:  # noqa: ANN001
     """Retouch one piece's frames into ``dst`` with a landmarker fresh for this piece (``models[0]`` makes one, so
     the pixels never depend on which pieces ran before); returns its record (frames with a face, measurements)."""
@@ -570,8 +604,8 @@ def _retouch_piece(
         assert proc.stdin is not None
         try:
             pictures = zip(
-                _decode(rush, s0, s0 + frames, fps, colour, pix, size, rgb_threads),
-                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, yuv_threads),
+                _decode(rush, s0, s0 + frames, fps, colour, pix, size, rgb_threads, tail_clone=tail_clone),
+                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size, yuv_threads, tail_clone=tail_clone),
             )
             mattes = read_alpha(matte, threads_=rgb_threads) if matte is not None else (None for _ in range(frames))
             frames_in = zip(pictures, mattes)
@@ -671,7 +705,7 @@ def _retouch_piece(
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"skin: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
     lossless = mezzanine_encoder(kind, ypix).lossless
-    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps, budget) if lossless else None
+    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps, budget, tail_clone) if lossless else None
     os.replace(tmp, dst)
     return {"face_frames": faces, "matte": matte is not None, **meter.result(), "outside_changed": outside}
 
@@ -790,6 +824,7 @@ def skin(ctx: Ctx) -> None:
     if vs is None:
         raise StageFailed(f"skin: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
     out_fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, role, out_fps)
     n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
     track = ((analysis or {}).get("rushes") or {}).get(role)
@@ -832,7 +867,7 @@ def skin(ctx: Ctx) -> None:
             s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)
             dst = piece_file(ctx, role, key)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            reason = _coverage(p, raw0, n_rush, role, out_fps) if p.frames > 0 else "empty piece"
+            reason = _coverage(p, raw0, n_rush, role, out_fps, tail_clone) if p.frames > 0 else "empty piece"
             if reason is None and _has_face(track, p.src0, p.src1) is False:
                 reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
             rec = {"frames": p.frames, "src": [s0, s1]}
@@ -885,6 +920,7 @@ def skin(ctx: Ctx) -> None:
                             fmt,
                             ctx.compute_threads(),
                             matte_file,
+                            tail_clone,
                         )
                     # cached also when no frame had a face (a pass-through result): a re-run skips its decode
                     scratch = ctx.w("scratch") / f"skin-{os.getpid()}-{key}.mkv"

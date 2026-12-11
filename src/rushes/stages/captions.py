@@ -38,7 +38,7 @@ from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..render.camera import moved_box
 from ..render.moves_io import load_segments, moves_input
-from ..timeline import from_dicts, master_offset_s, output_fps, to_take, words_in_pieces
+from ..timeline import from_dicts, master_offset_s, output_fps, to_take, video_offset_s, words_in_pieces
 from ..util import log
 from .broll import broll_input, load_spans
 from .layout import layout_input
@@ -1325,7 +1325,7 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
     try:
         ing = read_artifact(ctx.w("ingest.json"), "ingest")
         rush = Path(ing["main"])
-        offset = float((ing.get("offsets") or {}).get("main", 0.0) or 0.0)
+        offset = video_offset_s(ing, "main")
         if video_stream(probe(rush)) is None:
             return None
         to_rush = lambda t: None if (tk := to_take(pieces, t)) is None else tk + offset  # noqa: E731

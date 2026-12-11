@@ -16,7 +16,7 @@ from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..secrets import SECRETS
-from ..timeline import from_dicts
+from ..timeline import from_dicts, video_offset_s
 from ..util import log, run, which
 
 PII = [
@@ -109,13 +109,15 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
     d = ctx.w("scan_frames")
     d.mkdir(exist_ok=True)
     scan_args = (bool(ctx.p("scan.secrets")), bool(ctx.p("scan.pii")), ctx.p("scan.words"))
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    video_offset = video_offset_s(ing, "main")
     hits = []
     for i, p in enumerate(edl["pieces"]):
         t = p["src0"] + 0.5
         while t < p["src1"]:
             f = d / f"f{i:04d}_{t:.1f}.png"
             run(
-                ["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", edl["source"], "-frames:v", "1"]
+                ["ffmpeg", "-v", "error", "-y", "-ss", f"{max(0.0, t + video_offset):.2f}", "-i", edl["source"], "-frames:v", "1"]
                 + ["-vf", f"scale={OCR_WIDTH}:-2", f]
             )
             res = eng(str(f))

@@ -149,6 +149,8 @@
  "retakes.enabled",
  "retakes.filler_words",
  "retakes.min_shared_words",
+ "rushes.cam.video_delay_ms",
+ "rushes.main.video_delay_ms",
  "screen.crop_chrome",
  "screen.max_zoom",
  "screen.reframe",

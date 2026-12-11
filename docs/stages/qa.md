@@ -22,7 +22,7 @@ For a review pack an agent can read (a filmstrip and waveform at each cut, the g
 
 ## Status
 
-**Full** for the gates below. VMAF runs only with an ffmpeg built with libvmaf. On the roadmap: a lip-sync check (audio onsets against mouth motion).
+**Full** for the gates below. VMAF runs only with an ffmpeg built with libvmaf. Lip sync is checked when the face-landmarker model and a full-frame presenter appearance of at least six seconds are available; otherwise the report records why it was not checked.
 
 ## Why this tool
 
@@ -33,6 +33,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `resolution` | Master size equals `render.width` x `render.height`. |
 | `frame_count` | The master has exactly the EDL's frames (sum of `f1 - f0`, which is `round(runtime x fps)`); skipped when an intro or outro is joined. |
 | `av_sync` | Video and audio durations differ by no more than `qa.av_sync_ms`. |
+| `lip_sync` | On full-frame presenter appearances from `layout.json`, the median `jawOpen`/voice lag stays within 67 ms of the documented -133 ms natural mouth lead. A confident failure logs the suggested `rushes.<role>.video_delay_ms` override; QA never re-renders automatically. |
 | `loudness` | Integrated loudness within `qa.loudness_tolerance` LU of `audio.target_lufs`. |
 | `true_peak` | True peak at or below `qa.max_true_peak`. |
 | `no_clipping` | No clipped samples. |
@@ -72,7 +73,7 @@ Alternatives:
 |---|---|---|
 | ffmpeg-quality-metrics and VMAF | MIT; BSD-2-Clause-Patent | qa calls ffmpeg's libvmaf filter directly when present. Debian's ffmpeg has no libvmaf filter, so a different build is needed. |
 | pyloudnorm | MIT | Loudness measurement alternative. |
-| A custom lip-sync model | varies | Roadmap; research-grade models have unclear weight licences. |
+| MediaPipe face landmarker | Apache-2.0 | `rushes models fetch face-landmarker`; supplies the deterministic `jawOpen` signal. Missing weights skip the gate. |
 
 ## Profile keys it reads
 
@@ -98,7 +99,7 @@ Alternatives:
 
 ## Inputs and outputs
 
-- Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`, and
+- Input: `out/master.mp4`, `work/edl.json`, `work/ingest.json`, `work/layout.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`, and
   `work/voice_bus.wav` for the informational voice measurements and tone gates.
 - `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, informational voice LRA and per-30-second speech p90 spread, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`); `info.audio_offset_ms.bumpers` then says the intro and outro audio themselves are not checked, and a master joined by a render that did not record `intro_frames` is not measured and gets a notice (`audio_offset: not checked (...)`).
 - `out/qa.json` `engines`: one row per stage that ran and engine or external program it used: `stage`, `engine`, `family`, `backend` (for example `cpu`, `remote:cuda`, `encoder libx264`), `version`, `licence`, `isolation` (`inproc`, `subprocess`, `program`). Port engines (matte, face, depth, graphics) come from what `ctx.engines` recorded; external programs and ASR/cut engines get their licence from the component registry. Disabled stages list nothing.

@@ -253,7 +253,7 @@ def render_draft(dctx: Ctx) -> dict:
         tail_pad_frames,
         window_path,
     )  # noqa: PLC0415
-    from .timeline import from_dicts, output_fps  # noqa: PLC0415
+    from .timeline import from_dicts, output_fps, video_offset_s, video_tail_clone_frames  # noqa: PLC0415
 
     ing = read_artifact(dctx.w("ingest.json"), "ingest")
     edl = read_artifact(dctx.w("edl.json"), "edl")
@@ -275,7 +275,7 @@ def render_draft(dctx: Ctx) -> dict:
         if fast:
             pieces = from_dicts(edl["pieces"], fps)
             cam = bool(plan.get("pip") and ing.get("cam"))
-            off = float(ing.get("offsets", {}).get("main", 0.0))
+            off = video_offset_s(ing, "main")
             fontsdir = dctx.p("brand_values.font_dir") or None
             fades = edge_fades(
                 float(edl.get("fade_in_s") or 0),
@@ -296,6 +296,8 @@ def render_draft(dctx: Ctx) -> dict:
                 load_dissolves(dctx),
                 fades,
                 start_pad_frames=pad_n,
+                main_tail_clone=video_tail_clone_frames(ing, "main", fps),
+                cam_tail_clone=video_tail_clone_frames(ing, "cam", fps),
             )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             edit_frames = sum(p.frames for p in pieces if p.frames > 0)

@@ -71,6 +71,25 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `audio_track` | integer or string | 0.. | Which audio stream of the main file (or of the ingest.audio file) is the voice: auto reads the stream titles and takes the one marked edit, raw, mic or voice (in that order), never one marked mix, desktop, game or music, else the first; a number is the stream index (0 = first); other text picks the first stream whose title contains it. ingest.json records the choice and why. |
 | `sync` | string | `xcorr`, `none` | How extra files are synced to the main file: xcorr (audio cross-correlation) or none. |
 
+## [rushes]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `main` | object |  | Per-main-rush picture timing. Audio sync stays in ingest.offsets and is never changed here. |
+| `cam` | object |  | Per-cam-rush picture timing. Audio sync stays in ingest.offsets and is never changed here. |
+
+### [rushes.main]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `video_delay_ms` | number or string | `auto` | Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move. |
+
+### [rushes.cam]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `video_delay_ms` | number or string | `auto` | Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move. |
+
 ## [analyze]
 
 | Key | Type | Allowed | What it does |

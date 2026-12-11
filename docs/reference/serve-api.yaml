@@ -739,6 +739,8 @@ components:
               fps: {type: [number, "null"]}
               audio: {type: [integer, "null"], description: number of audio streams}
               offset: {type: number, description: "sync offset in seconds from ingest (file time = master time + offset)"}
+              video_delay_ms: {type: number, description: "picture-only delay in milliseconds; positive selects a later frame while audio stays on the offset clock"}
+              video_delay_source: {enum: [measured, override, none], description: "how ingest chose video_delay_ms"}
         profiles: {type: array, items: {type: string}, description: profiles that have a run folder (_rushes/<profile>)}
         runs:
           type: array

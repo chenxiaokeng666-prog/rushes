@@ -12,8 +12,8 @@ when an earlier piece changes, so the range cache serves every untouched range. 
 
 Skipped with a recorded reason, never matted as an empty subject:
 
-- planned ranges outside the rush's coverage: starting before the rush does (a camera started late) or ending more than
-  ``TAIL_CLONE`` frames after its last frame (render clones at most that many);
+- planned ranges outside the rush's coverage: starting before the rush does (a camera started late) or ending beyond
+  the delay-aware last-frame hold (the positive picture delay in frames plus ``TAIL_CLONE``);
 - ranges where the analyze face track has no face at any sample (screen-only pictures, a camera pointed away). Without
   a face track (analyze skipped or no face engine) every covered planned range is matted.
 
@@ -72,7 +72,7 @@ from ..pipeline import Ctx, StageFailed, stage
 from ..pipeline import cancelled as run_cancelled
 from ..profiles import COARSE_MATTES
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root
-from ..timeline import Piece, load_pieces, output_fps
+from ..timeline import Piece, load_pieces, output_fps, video_tail_clone_frames
 from ..util import log
 
 DIR = "matte"
@@ -354,15 +354,15 @@ def rush_frames(path: Path, fps: float) -> int:
     return max(0, round((v0 - start + float(dur)) * fps))
 
 
-def _coverage(p, raw0: int, n_rush: int, role: str, fps: float) -> str | None:  # noqa: ANN001
+def _coverage(p, raw0: int, n_rush: int, role: str, fps: float, tail_clone: int = TAIL_CLONE) -> str | None:  # noqa: ANN001
     """Why a piece's frames ``raw0 .. raw0 + p.frames`` (rush frames at ``fps``, before clamping) are not all on the
-    rush, or None. Up to ``TAIL_CLONE`` frames past its end are fine: render clones the last frame."""
+    rush, or None. Up to the delay-aware ``tail_clone`` frames past its end are held on the last frame."""
     if raw0 < 0:
         return f"before the {role} rush starts ({raw0 / fps:+.2f} s on the rush; the take begins earlier than it)"
-    if raw0 + p.frames > n_rush + TAIL_CLONE:
+    if raw0 + p.frames > n_rush + tail_clone:
         return (
             f"outside the {role} rush: needs frames {raw0}-{raw0 + p.frames} at {fps:g} fps, the rush has {n_rush}"
-            f" (+{TAIL_CLONE} cloned)"
+            f" (+{tail_clone} cloned)"
         )
     return None
 
@@ -596,7 +596,16 @@ def _foreground_mask_cached(
 
 
 def _refine_piece(
-    ctx: Ctx, cache: RangeCache, rhash: str, rush: Path, s0: int, s1: int, fps: float, dst: Path, method: str
+    ctx: Ctx,
+    cache: RangeCache,
+    rhash: str,
+    rush: Path,
+    s0: int,
+    s1: int,
+    fps: float,
+    dst: Path,
+    method: str,
+    tail_clone: int = TAIL_CLONE,
 ) -> tuple[bool, dict]:
     """Refine the alpha at ``dst`` (the engine's, frames ``s0 .. s1`` of ``rush`` at ``fps``) in place, from the range
     cache when the same alpha was refined before. Returns ``(hit, checks)``: the harm checks against the coarse alpha
@@ -622,7 +631,8 @@ def _refine_piece(
     dec_t, alpha_t, enc_t = split((2, 1, 1))
 
     def refined():  # noqa: ANN202
-        for i, (f, a) in enumerate(zip(decode_range(rush, s0, s1, fps, threads_=dec_t), read_alpha(dst, threads_=alpha_t))):
+        source = decode_range(rush, s0, s1, fps, threads_=dec_t, tail_clone=tail_clone)
+        for i, (f, a) in enumerate(zip(source, read_alpha(dst, threads_=alpha_t))):
             out = refine(f, a, method)
             c = refine_checks(a, out, blocks=i % CHECK_EVERY == 0)
             worst["area_loss"] = max(worst["area_loss"], c["area_loss"])
@@ -690,6 +700,7 @@ def matte(ctx: Ctx) -> None:
     if stream is None:
         raise StageFailed(f"matte: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
     out_fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, role, out_fps)
     n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
     rush = ((analysis or {}).get("rushes") or {}).get(role)
@@ -726,7 +737,7 @@ def matte(ctx: Ctx) -> None:
         p = Piece(original.rush, src0, src1, a / out_fps, z / out_fps, a, z)
         raw0 = round((original.src0 + offset) * out_fps) + rel0
         s0, s1 = max(0, raw0), max(0, raw0) + p.frames
-        reason = _coverage(p, raw0, n_rush, role, out_fps)
+        reason = _coverage(p, raw0, n_rush, role, out_fps, tail_clone)
         if reason is None and _has_face(rush, p.src0, p.src1) is False:
             reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
         key = f"{k:04d}" if (a, z) == (original.f0, original.f1) else f"{k:04d}-{rel0:06d}-{rel1:06d}"
@@ -800,7 +811,15 @@ def matte(ctx: Ctx) -> None:
                 ):
                     limit = _pipeline_bytes(p.frames, width, height, overlap) if client is not None else matte_budget()
                     with frame_budget(limit):
-                        req = MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None, stride=stride)
+                        req = MatteReq(
+                            rush=rush_path,
+                            f0=s0,
+                            f1=s1,
+                            fps=out_fps,
+                            seed_mask=None,
+                            stride=stride,
+                            tail_clone=tail_clone,
+                        )
                         return active.run(req, ctx)
 
         def stop_peers(future: Future) -> None:
@@ -877,7 +896,7 @@ def matte(ctx: Ctx) -> None:
                 _link(Path(res.alpha), dst)
                 if method != "off":
                     assert cache is not None
-                    hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
+                    hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method, tail_clone)
                     counts["hits" if hit else "misses"] += 1
                 static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
                 stats, sampled = _alpha_stats_samples(dst, static, face, sample_plan.get(key))

@@ -20,6 +20,8 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # ingest role/stream choices (the boolean changes no path; audio_track selects an existing stream, never a path)
         "ingest.cam_as_main_when_alone",
         "ingest.audio_track",
+        "rushes.main.video_delay_ms",
+        "rushes.cam.video_delay_ms",
         # chapters
         "plan.chapters",
         "plan.chapter_every",

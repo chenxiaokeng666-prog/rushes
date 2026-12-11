@@ -6,6 +6,7 @@
   rushes stages                                     the stages, their layer and the profile keys each reads
   rushes profile list|show|explain|diff|validate|new|suggest|schema
   rushes doctor                                     hardware, accelerators and installed tools
+  rushes doctor sync <take-or-video> [--rush cam]   measure picture-to-voice lip sync
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id] [--core]       hash-verified model weights (fetch is the only download)
   rushes examples list|fetch <slug>                 list offline; fetch public media by size and sha256
@@ -395,7 +396,82 @@ def _filler_alignment(prof) -> tuple[dict, list[str]]:  # noqa: ANN001 - rushes.
     return data, [f"filler cuts stay in: word alignment not ready ({blocked[0]}): {blocked[1]}"]
 
 
+def _sync_video(target: Path, requested: str | None) -> tuple[Path, str | None]:
+    """Resolve a doctor-sync file directly, or a take's newest ingest role (then a conservative filename guess)."""
+    from .media import VIDEO_EXT  # noqa: PLC0415
+
+    target = target.resolve()
+    if target.is_file():
+        if target.suffix.lower() not in VIDEO_EXT:
+            raise RushesError("usage", f"not a supported video: {target}", fix="pass a take folder or video file")
+        return target, requested
+    if not target.is_dir():
+        raise RushesError("usage", f"take or video not found: {target}", fix="pass a take folder or video file")
+    ingest_files = sorted(target.glob("_rushes/*/work/ingest.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for ingest in ingest_files:
+        try:
+            doc = json.loads(ingest.read_text())
+        except (OSError, ValueError):
+            continue
+        role = requested or ("cam" if doc.get("cam") else "main")
+        if doc.get(role) and Path(doc[role]).is_file():
+            return Path(doc[role]), role
+    videos = sorted((p for p in target.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT), key=lambda p: p.name)
+    if not videos:
+        raise RushesError("usage", f"no video files in {target}", fix="pass the take folder that holds the recordings")
+    role = requested or ("cam" if any("cam" in p.stem.lower() for p in videos) else "main")
+    if role == "cam":
+        matches = [p for p in videos if any(word in p.stem.lower() for word in ("cam", "camera", "webcam", "face"))]
+    else:
+        matches = [p for p in videos if not any(word in p.stem.lower() for word in ("cam", "camera", "webcam"))]
+    if not matches:
+        raise RushesError("usage", f"the take has no {role} video", fix=f"run ingest first or pass the {role} video directly")
+    return max(matches, key=lambda p: p.stat().st_size), role
+
+
+def cmd_doctor_sync(args: argparse.Namespace) -> int:
+    from .media import fps_of, probe, video_stream  # noqa: PLC0415
+    from .sync_probe import FPS, NATURAL_LEAD_MS, measure  # noqa: PLC0415
+
+    video, role = _sync_video(Path(args.target), args.rush)
+    landmarker = Path(args.landmarker).resolve() if args.landmarker else None
+    if landmarker is not None and not landmarker.is_file():
+        raise RushesError(
+            "usage", f"face landmarker not found: {landmarker}", fix="fix --landmarker or drop it to use the model registry"
+        )
+    result = measure(video, start=1.0, windows=6, window=12.0, landmarker=landmarker)
+    result["role"] = role
+    result["natural_lead_ms"] = NATURAL_LEAD_MS
+    stream = video_stream(probe(video)) or {}
+    fps = fps_of(stream) if stream else FPS
+    if result.get("lag_ms") is not None:
+        frames = round((float(result["lag_ms"]) - NATURAL_LEAD_MS) * fps / 1000.0)
+        result["suggested_video_delay_ms"] = round(frames * 1000.0 / fps)
+    else:
+        result["suggested_video_delay_ms"] = None
+    if result.get("lag_ms") is None:
+        human = f"{video.name}: lip sync not measured ({result.get('reason') or 'no strong face windows'})"
+    else:
+        confidence = "low-confidence fallback" if result.get("low_confidence") else result.get("confidence", "low")
+        human = (
+            f"{video.name}: picture lag {float(result['lag_ms']):+g} ms; natural lead {NATURAL_LEAD_MS:+d} ms\n"
+            f"  picture correction {float(result['suggested_video_delay_ms']):+g} ms ({confidence}; "
+            f"{result['used']}/{len(result['windows'])} strong windows, spread {result.get('spread_frames')} frames)"
+        )
+        if result.get("low_confidence"):
+            human += "\n  The face-landmarker model is missing; mouth motion is diagnostic only and is never auto-applied."
+    _out(args, result, human)
+    return 0 if result.get("lag_ms") is not None else 2
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
+    if args.run == "sync":
+        if not args.target:
+            raise RushesError("usage", "doctor sync needs a take folder or video", fix="rushes doctor sync <take-or-video>")
+        args.action = "sync"
+        return cmd_doctor_sync(args)
+    if args.target:
+        raise RushesError("usage", f"unexpected doctor argument: {args.target}", fix="use `rushes doctor sync <take-or-video>`")
     from .hardware import (  # noqa: PLC0415
         STAGE_BACKENDS,
         asr_device,
@@ -1233,6 +1309,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="detect hardware, accelerators and tools")
     p.add_argument("run", nargs="?", help="run folder: show an examples check hint when it belongs to a known example")
+    p.add_argument("target", nargs="?", help="doctor sync: take folder or video file")
+    p.add_argument("--rush", choices=["cam", "main"], help="doctor sync: rush role from a take (default cam when present)")
+    p.add_argument("--landmarker", help="doctor sync: face_landmarker.task override (default: models registry)")
     p.add_argument(
         "--accel",
         choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],

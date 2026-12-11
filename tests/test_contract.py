@@ -152,6 +152,28 @@ def test_doctor_without_ffmpeg_is_127(monkeypatch, capsys):
     assert rc == 127 and env["error"]["kind"] == "missing_tool"
 
 
+def test_doctor_sync_json_wraps_the_probe(monkeypatch, capsys, tmp_path):
+    video = tmp_path / "cam.mp4"
+    video.touch()
+    result = {
+        "windows": [{"corr": 0.4}] * 4,
+        "used": 4,
+        "lag_ms": 200,
+        "spread_frames": 1,
+        "confidence": "high",
+        "low_confidence": False,
+    }
+    monkeypatch.setattr("rushes.cli._sync_video", lambda _target, _role: (video, "cam"))
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: dict(result))
+    monkeypatch.setattr("rushes.media.probe", lambda _path: {"streams": [{"codec_type": "video"}]})
+    monkeypatch.setattr("rushes.media.video_stream", lambda doc: doc["streams"][0])
+    monkeypatch.setattr("rushes.media.fps_of", lambda _stream: 30.0)
+    assert main(["doctor", "sync", str(video), "--rush", "cam", "--json"]) == 0
+    env = json.loads(capsys.readouterr().out)
+    assert env["command"] == "doctor sync" and env["data"]["role"] == "cam"
+    assert env["data"]["suggested_video_delay_ms"] == 333
+
+
 def test_deps_outdated_is_exit_3_with_warnings(monkeypatch, capsys):
     rows = [{"id": "x", "status": "outdated", "pinned": "1", "latest": "2"}]
     monkeypatch.setattr("rushes.deps.check", lambda *a, **k: rows)
@@ -268,8 +290,8 @@ def test_stage_fingerprints_leave_out_the_cli():
         assert "rushes.compute" not in mods and "rushes.utilization" not in mods, stage
     for stage in ("analyze", "matte", "skin", "bokeh"):
         assert not {"hardware.threads", "hardware.reserve_cores"} & set(stages[stage].reads)
-    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
-    assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
+    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler/take store; 33 with secrets; 37 with lip-sync probe
+    assert len(fingerprint_modules("rushes.stages.ingest")) <= 37
 
 
 def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):

@@ -39,9 +39,9 @@ def _ff(*args) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
 
 
-def _ramp_clip(path: Path, seconds: float = 2.0) -> Path:
+def _ramp_clip(path: Path, seconds: float = 2.0, rate: str = "30") -> Path:
     """Luma rises 3 video levels per frame (lossless), so a frame's brightness tells its source index."""
-    graph = f"nullsrc=s=160x90:r={int(FPS)},geq=lum='min(16+N*3\\,250)':cb=128:cr=128"
+    graph = f"nullsrc=s=160x90:r={rate},geq=lum='min(16+N*3\\,250)':cb=128:cr=128"
     _ff(
         "-f",
         "lavfi",
@@ -81,7 +81,7 @@ def _face_rows(duration: float, present) -> list[dict]:  # noqa: ANN001
     return rows
 
 
-def _ctx(ctx_factory, main: Path, duration: float, spans, present=lambda t: True, **values):  # noqa: ANN001
+def _ctx(ctx_factory, main: Path, duration: float, spans, present=lambda t: True, fps: float = FPS, **values):  # noqa: ANN001
     from rushes.stages.cut import timeline
 
     vals = {
@@ -94,11 +94,11 @@ def _ctx(ctx_factory, main: Path, duration: float, spans, present=lambda t: True
     }
     ctx = ctx_factory(**{**vals, **values})
     ing = {"main": str(main), "cam": None, "audio_file": None, "duration": duration, "width": 160, "height": 90}
-    ing |= {"fps": FPS, "codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
+    ing |= {"fps": fps, "codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
     write_artifact(ctx.w("ingest.json"), "ingest", ing)
     pieces = [{"src0": a, "src1": b, "sids": [i]} for i, (a, b) in enumerate(spans)]
-    runtime = timeline(pieces, FPS)
-    edl = {"engine": "words", "fps": FPS, "out_fps": FPS, "source": str(main), "pieces": pieces, "runtime": runtime}
+    runtime = timeline(pieces, fps)
+    edl = {"engine": "words", "fps": fps, "out_fps": fps, "source": str(main), "pieces": pieces, "runtime": runtime}
     edl |= {"source_duration": duration, "cut_sentences": [], "kept_sentences": list(range(len(spans))), "chapters": []}
     edl |= {"reject": [], "warnings": []}
     write_artifact(ctx.w("edl.json"), "edl", edl)
@@ -741,16 +741,59 @@ def _ramp(path: Path, seconds: float, rate: int, vfr: bool = False) -> Path:
     return path
 
 
-def _render_means(rush: Path, start: int, frames: int, fps: float) -> list[float]:
+def _render_means(rush: Path, start: int, frames: int, fps: float, tail_clone: int = 2) -> list[float]:
     """Mean luma per frame of exactly what render's run_chain cuts for ``frames`` from index ``start`` (no seek)."""
     from rushes.engines.matte import luma
     from rushes.render.compose import run_chain
 
-    graph = run_chain("0:v", start, frames, fps, "o")
+    graph = run_chain("0:v", start, frames, fps, "o", tail_clone=tail_clone)
     cmd = ["ffmpeg", "-v", "error", "-i", str(rush), "-filter_complex", graph, "-map", "[o]", "-fps_mode", "passthrough"]
     raw = subprocess.run([*cmd, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     n = len(raw) // (160 * 90 * 3)
     return [float(luma(np.frombuffer(raw, np.uint8)[i * 43200 : (i + 1) * 43200].reshape(90, 160, 3)).mean()) for i in range(n)]
+
+
+@ffmpeg_only
+@pytest.mark.parametrize(("fps", "rate"), [(30.0, "30"), (30000 / 1001, "30000/1001")])
+@pytest.mark.parametrize("delay_ms", [300, -300])
+def test_end_of_rush_decoders_hold_for_picture_delay(tmp_path, fps, rate, delay_ms):
+    from rushes.engines.matte import decode_range
+    from rushes.picture.yuv import layout, planar_fmt
+    from rushes.stages.bokeh import _planes
+    from rushes.stages.skin import _vf
+    from rushes.timeline import video_tail_clone_frames
+
+    rush = _ramp_clip(tmp_path / "take.mp4", seconds=2.0, rate=rate)
+    ing = {"video_delays": {"main": {"video_delay_ms": delay_ms, "source": "override"}}}
+    tail_clone = video_tail_clone_frames(ing, "main", fps)
+    frames = round(0.1 * fps)  # shorter than the positive shift: its first requested frame is already past EOF
+    start = round((1.9 + delay_ms / 1000.0) * fps)
+
+    assert len(_render_means(rush, start, frames, fps, tail_clone)) == frames
+    assert len(list(decode_range(rush, start, start + frames, fps, tail_clone=tail_clone))) == frames
+    assert f"tpad=stop_mode=clone:stop={tail_clone}" in _vf(fps, start, start + frames, "null", tail_clone=tail_clone)[1]
+    vs = video_stream(probe(rush))
+    lay = layout(planar_fmt(str(vs["pix_fmt"])))
+    size = (int(vs["width"]), int(vs["height"]))
+    assert len(list(_planes(rush, start, start + frames, fps, lay, size, tail_clone=tail_clone))) == frames
+
+
+@ffmpeg_only
+@pytest.mark.parametrize(("fps", "rate"), [(30.0, "30"), (30000 / 1001, "30000/1001")])
+@pytest.mark.parametrize("delay_ms", [300, -300])
+def test_matte_last_piece_at_rush_end_survives_picture_delay(ctx_factory, tmp_path, fake_matte, fps, rate, delay_ms):
+    rush = _ramp_clip(tmp_path / "take.mp4", seconds=2.0, rate=rate)
+    ctx, edl = _ctx(ctx_factory, rush, 2.0, [(1.9, 2.0)], fps=fps)
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    ing["video_delays"] = {"main": {"video_delay_ms": delay_ms, "source": "override"}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    fake_matte(pattern="luma")
+
+    assert run_stage(ctx, load_stages()["matte"])
+    rec = read_artifact(ctx.w("matte.json"), "matte")["pieces"]["0000"]
+    want = from_dicts(edl["pieces"], fps)[0].frames
+    assert "skipped" not in rec
+    assert rec["frames"] == want == count_frames(ctx.w("matte/0000.mkv"))
 
 
 def _set_rates(ctx, rush_fps: float, out_fps: float, spans) -> list:  # noqa: ANN001
@@ -1186,7 +1229,7 @@ def test_stride_is_part_of_request_engine_fingerprint(ctx_factory, tmp_path):
     clip.write_bytes(b"fingerprint only")
     one = MatteReq(clip, 0, 3, FPS, stride=1)
     three = MatteReq(clip, 0, 3, FPS, stride=3)
-    assert one.engine_cache_material() == {"stride": 1}
+    assert one.engine_cache_material() == {"stride": 1, "tail_clone": 2}
     assert bound.fingerprint(ctx=ctx, req=one) != bound.fingerprint(ctx=ctx, req=three)
 
 

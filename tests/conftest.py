@@ -103,6 +103,7 @@ SAMPLE_ARGS = [
     "render.width=640",
     "--set",
     "render.height=360",
+    # The shared empty-model fixture exercises the classic fast path; presenter-finish stages have their own model tests.
     "--set",
     "matte.enabled=false",
     "--set",

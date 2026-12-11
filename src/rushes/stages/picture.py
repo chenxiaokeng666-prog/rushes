@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, StageFailed, stage
+from ..timeline import video_offset_s
 from ..util import log
 
 # picture.plugins once reserved these for v0.2; they shipped as their own stages, switched on by these keys.
@@ -79,7 +80,7 @@ def picture(ctx: Ctx) -> None:
             "corner": P["pip_corner"],
             "size": P["pip_size"],
             "margin": P["pip_margin"],
-            "offset": ing.get("offsets", {}).get("cam", 0.0),
+            "offset": video_offset_s(ing, "cam"),
         }
         if layout == "pip"
         else None,

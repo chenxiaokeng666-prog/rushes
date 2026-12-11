@@ -56,6 +56,21 @@
       "type": "object",
       "additionalProperties": true
     },
+    "video_delays": {
+      "type": "object",
+      "description": "Per picture rush (main/cam): applied picture-only delay, measured evidence, and measured/override/none source. Audio offsets are unchanged.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["video_delay_ms", "source"],
+        "properties": {
+          "video_delay_ms": {"type": "number"},
+          "source": {"enum": ["measured", "override", "none"]},
+          "measurement": {"type": "object", "additionalProperties": true},
+          "reason": {"type": "string"}
+        },
+        "additionalProperties": true
+      }
+    },
     "warnings": {
       "type": "array",
       "items": {

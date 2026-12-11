@@ -255,6 +255,42 @@
     }
    }
   },
+  "rushes": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "main": {
+     "type": "object",
+     "description": "Per-main-rush picture timing. Audio sync stays in ingest.offsets and is never changed here.",
+     "additionalProperties": false,
+     "properties": {
+      "video_delay_ms": {
+       "type": [
+        "number",
+        "string"
+       ],
+       "pattern": "^auto$",
+       "description": "Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move."
+      }
+     }
+    },
+    "cam": {
+     "type": "object",
+     "description": "Per-cam-rush picture timing. Audio sync stays in ingest.offsets and is never changed here.",
+     "additionalProperties": false,
+     "properties": {
+      "video_delay_ms": {
+       "type": [
+        "number",
+        "string"
+       ],
+       "pattern": "^auto$",
+       "description": "Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move."
+      }
+     }
+    }
+   }
+  },
   "analyze": {
    "type": "object",
    "additionalProperties": false,

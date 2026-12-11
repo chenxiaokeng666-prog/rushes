@@ -85,6 +85,16 @@ def test_windows_without_overlays_is_one_window():
     assert split_windows(10.0, 30, []) == [Window(0.0, 10.0, 0, 300, ())]
 
 
+def test_render_piece_start_uses_audio_offset_plus_picture_delay():
+    from rushes.render.fastpath import piece_starts
+    from rushes.timeline import Piece, video_offset_s
+
+    p = Piece("main", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    ing = {"offsets": {"main": 0.2}, "video_delays": {"main": {"video_delay_ms": 300, "source": "measured"}}}
+    start, frames = piece_starts([p], 30.0, video_offset_s(ing, "main"))[0]
+    assert start == round((p.src0 + 0.2 + 0.3) * 30) == 75 and frames == 30
+
+
 # ---------------------------------------------------------------------------------------------------- media helpers
 
 
@@ -239,7 +249,9 @@ def _full_ctx(tmp_path: Path, **values) -> tuple[Ctx, dict]:
 
     take = _make_take(tmp_path)
     prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
-    prof.values.update({"skin.enabled": False, "bokeh.enabled": False} | values)  # pixel stages only when a test asks
+    prof.values.update(
+        {"matte.enabled": False, "skin.enabled": False, "bokeh.enabled": False} | values
+    )  # pixel stages only when a test asks
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     vs = video_stream(probe(take / "take.mp4"))
     fps = fps_of(vs)
@@ -586,8 +598,15 @@ def test_vfr_phone_footage_renders_frame_exact(tmp_path, path):
         *("-t", "4", "-vf", "setpts='(floor(N/2)*0.075+mod(N,2)*0.05)/TB'", "-fps_mode", "vfr"),
         *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", take / "phone.mp4"),
     )
-    prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180", "skin.enabled=false"])
-    prof.values["graphics.enabled"] = True  # the windows path registers a graphics overlay below
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    prof.values.update(
+        {
+            "matte.enabled": False,
+            "skin.enabled": False,
+            "bokeh.enabled": False,
+            "graphics.enabled": True,  # the windows path registers a graphics overlay below
+        }
+    )
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ctx.stage = "ingest"
     ingest(ctx)

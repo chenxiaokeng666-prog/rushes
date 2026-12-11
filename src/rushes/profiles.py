@@ -481,7 +481,16 @@ changelog = ["created from {extends}"]
 def known_keys() -> set[str]:
     ks = set(TOP)
     for sec, keys in SPEC.items():
-        ks |= {f"{sec}.{k}" for k in keys}
+        for key, (typ, _desc, extra) in keys.items():
+            # Most object-valued keys are intentional leaf dictionaries (graphics.lower_third,
+            # broll.inserts, ...). A schema object with fixed properties and no dictionary-key
+            # marker is instead a nested profile namespace, such as rushes.main.video_delay_ms.
+            properties = extra.get("properties") if typ == "object" else None
+            dotted = f"{sec}.{key}"
+            if properties and dotted not in _DICT_KEYS:
+                ks |= {f"{dotted}.{child}" for child in properties}
+            else:
+                ks.add(dotted)
     ks |= {f"brand_values.{k}" for k in BRAND}
     return ks
 
