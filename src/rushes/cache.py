@@ -8,8 +8,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -178,6 +180,25 @@ def _fsync_dir(d: Path) -> None:
 _UMASK_LOCK = threading.Lock()
 
 
+def _replace(tmp: Path, path: Path, *, attempts: int = 12) -> None:
+    """``os.replace`` that rides out a reader holding ``path`` open on Windows.
+
+    Windows refuses to replace a file another handle has open ("Access is denied") until that handle closes; readers
+    of state and progress files hold them only for a moment, so retry with a short backoff (about 2 s in all).
+    Elsewhere, and for any other error, this is ``os.replace``.
+    """
+    delay = 0.005
+    for i in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or i == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.4)
+
+
 @contextmanager
 def atomic_write(path: Path) -> Iterator[Path]:
     """Yield a temp path next to ``path``; rename it into place only if the block finishes.
@@ -202,7 +223,7 @@ def atomic_write(path: Path) -> Iterator[Path]:
             os.chmod(tmp, mode)
             with open(tmp, "r+b") as f:
                 os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _replace(tmp, path)
         _fsync_dir(path.parent)
     except BaseException:
         if tmp.is_dir():

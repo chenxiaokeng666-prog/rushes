@@ -5,6 +5,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 ## [Unreleased]
 
 - Fixed: rendering, B-roll, layout and the audio chain failed with "Option not found" on FFmpeg 8 and newer (current Homebrew and Windows builds), which removed `-filter_complex_script`. Rushes now passes filter graphs with `-/filter_complex` on FFmpeg 7 and newer and keeps the old option for FFmpeg 6.
+- Fixed (Windows): a run could stop with `PermissionError: [WinError 5] Access is denied` when it replaced `state.json` (or another file written atomically) while something was reading it. The replace now retries for about two seconds on Windows.
 - Fixed: heavy-stage run preflight waits up to `hardware.remote_cold_start_s` for a configured worker, resolves and verifies every remote/local model (fetching when allowed), and exposes the planned lane, model and wait in doctor, status and `run_start` instead of failing late or silently taking CPU.
 - Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Changed: hands-off is the default in the web UI (runs go straight through; the agent's choices stay visible). Hands-on adds sign-off stops; a level you chose before is kept.
