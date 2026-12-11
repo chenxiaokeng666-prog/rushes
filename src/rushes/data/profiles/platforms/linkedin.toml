@@ -1,0 +1,11 @@
+# LinkedIn. Source: https://www.linkedin.com/help/linkedin/answer/a548372 (verified 2026-12-11)
+name = "linkedin"
+aspect = "any"
+max_width = 4096
+max_height = 2304
+max_duration_s = 900
+min_fps = 10
+container = "mp4"
+video_codecs = ["h264"]
+audio_codec = "aac"
+verified = "2026-12-11"
