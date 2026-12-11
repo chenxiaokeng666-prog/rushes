@@ -86,6 +86,20 @@ _FP16_LOCK = threading.Lock()
 _NUMERIC_LOCK = threading.Lock()
 _NUMERIC_CHECKS: dict[tuple[str, str, str, bool], bool] = {}
 
+# Device memory one more frame in a CUDA inference batch costs, in MiB at a 1024 px input (a worker sizes its batch to
+# the GPU memory free when a job starts: `rushes.engines.matte.plan_batch`). Estimated from the measured CPU peak above
+# (about 5.8 GB of activations per 1024 px frame in fp32, half that in fp16), and consistent with the 16 GB worker
+# log: portrait fp16 at batch 4 (about 11.6 GB plus weights) fits an idle card but spills once desktop apps hold
+# 3-4 GB. general-lite (swin-tiny) is smaller; the same figure keeps it safe. 2048 px (hr-matting) costs four times as
+# much. Refine with measured CUDA peaks per model when a worker reports them.
+BATCH_FRAME_MIB = {"fp16": 2900.0, "fp32": 5900.0}
+
+
+def batch_frame_mib(size: int, precision: str) -> float:
+    """`BATCH_FRAME_MIB` for an S x S input (activations grow with the pixel count)."""
+    return BATCH_FRAME_MIB.get(precision, BATCH_FRAME_MIB["fp32"]) * (size / 1024) ** 2
+
+
 # model = "auto" (ADR 0009 addendum): chosen from the backend and the total memory of the GPU ONNX Runtime uses
 # (`rushes.hardware.gpu_vram_gb`), against the measured peaks per worker.
 AUTO_PORTRAIT_VRAM_GB = 10.0  # portrait needs about 7.6 GB for the session at 1024 px
@@ -535,6 +549,7 @@ def birefnet(req: MatteReq | MatteLowReq | MatteLowBatchReq, ctx: EngineCtx) -> 
     ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
     ctx.log(f"effective precision on {ctx.backend}: {precision}")
     model, size = birefnet_model(sess, INPUT_SIZE[name], ctx.log)
+    model = replace(model, frame_mib=batch_frame_mib(size, precision))  # a worker sizes its CUDA batch with it
     if isinstance(req, MatteLowBatchReq):
         return run_matte_low_batch(req, pipeline_ctx, model, in_size=(size, size))
     if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 3): the client sent the S x S proxy

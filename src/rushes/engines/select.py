@@ -186,6 +186,7 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
         notify=lambda s: ctx.events.progress(message=s),
         notices=notices,
         probe=probe,
+        warn=lambda s: ctx.events.notice("warning", s, stage=ctx.stage),
     )
     if not backends:  # chosen for the worker only, and the worker is not usable now: the local choice after all
         eng, backends = _resolve(port, choice, allow, accel, ctx.stage)

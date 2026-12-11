@@ -14,7 +14,8 @@ The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk da
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
     POST   /v1/run   {"rushes_worker": 3, "rushes_worker_minor": 0, "job", "lease_s", ...}
-           -> JSON lines: {"log": "..."} and {"frames": n} (frames done, throttled; older clients skip them) ...
+           -> JSON lines: {"log": "..."}, {"frames": n} (frames done, throttled) and {"warning": "..."} (for the
+              run's warning events; older clients skip both) ...
               then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
     POST   /v1/jobs/<job>/heartbeat         -> renew its lease
@@ -101,8 +102,11 @@ SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 TYPE_PREFIXES: tuple[str, ...] = ("rushes.",)  # request/result types a worker may import
 BUSY_MODES = ("wait", "fallback", "fail")
 POLL_S = 60.0  # seconds between tries when a busy answer gives no retry_after
-LEASE_S = 20.0
+# A job's lease outlives a stalled client (a machine thrashing on memory delayed its heartbeats past a 20 s lease
+# and failed a 4K matte 135 s into a piece); the worker allows up to 300 s. Heartbeats stay every 5 s.
+LEASE_S = 90.0
 HEARTBEAT_S = 5.0
+LEASE_RETRIES = 2  # a job whose lease expired while this client still wanted it is re-leased this many times
 _clock = time.monotonic  # the busy-wait clock and sleeper (tests replace them; nothing here sleeps in a test)
 _sleep = time.sleep
 _wall = time.time  # the kept health answer's ``saved_at`` and its age (tests replace it)
@@ -424,6 +428,7 @@ class Client:
         self._upload_lock = threading.Lock()
         self._jobs: dict[object, set[str]] = {}
         self._heartbeat_stops: dict[tuple[object, str], threading.Event] = {}
+        self._cancel_reasons: dict[int, str] = {}  # id(owner event) -> why this Rushes cancelled it
         self._unowned_jobs = object()
         self._unknown_cache_nonce = uuid.uuid4().hex
         self._jobs_lock = threading.Lock()
@@ -440,6 +445,7 @@ class Client:
         state["_upload_locks"] = {}
         state["_jobs"] = {}
         state["_heartbeat_stops"] = {}
+        state["_cancel_reasons"] = {}
         state["_unowned_jobs"] = object()
         state["_unknown_cache_nonce"] = uuid.uuid4().hex
         return state
@@ -772,6 +778,7 @@ class Client:
         wait_s: int = 0,
         on_utilization: Callable[[str, dict], None] | None = None,
         cancelled: threading.Event | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> dict:
         job = str(msg.get("job") or "")
         leased = bool(re.fullmatch(r"[0-9a-f]{32}", job)) and _number(msg.get("lease_s"))
@@ -780,12 +787,25 @@ class Client:
         owner = cancelled if cancelled is not None else self._unowned_jobs
 
         def heartbeat() -> None:
-            interval = min(max(0.1, self.cfg.heartbeat_s), max(0.1, float(msg["lease_s"]) / 3))
+            lease = float(msg["lease_s"])
+            interval = min(max(0.1, self.cfg.heartbeat_s), max(0.1, lease / 3))
+            failing_since: float | None = None
+            warned = False
             while not stop.wait(interval):
                 try:
                     self.heartbeat_job(job)
-                except EngineError:
-                    pass  # the POST may still be queued at a gate, or the job may just have completed
+                    failing_since, warned = None, False
+                except EngineError as e:  # the POST may still be queued at a gate, or the job may just have completed
+                    now = time.monotonic()
+                    failing_since = now if failing_since is None else failing_since
+                    if not warned and now - failing_since >= lease / 2 and not stop.is_set():
+                        warned = True
+                        log(
+                            redact_url(
+                                f"WARNING: remote: no heartbeat accepted for job {job[:8]} for {now - failing_since:.0f} s "
+                                f"of its {lease:.0f} s lease ({e.message})"
+                            )
+                        )
 
         if leased:
             # Register first, then inspect the shared cancellation event while holding the same lock cancel_all uses.
@@ -798,18 +818,24 @@ class Client:
                 self.cancel_job(job)
                 with self._jobs_lock:
                     self._discard_job(owner, job)
-                raise EngineError("failed", "remote job was cancelled before it started")
+                raise self._cancelled_here(cancelled, "the remote job was cancelled before it started")
             threading.Thread(target=heartbeat, daemon=True, name="rushes-remote-heartbeat").start()
         body = json.dumps(msg).encode()
         try:
             if cancelled is not None and cancelled.is_set():
-                raise EngineError("failed", "remote job was cancelled before it started")
+                raise self._cancelled_here(cancelled, "the remote job was cancelled before it started")
             response = self._req("POST", "/v1/run", body, timeout=self.cfg.run_idle_timeout, wait_s=wait_s)
             with response as r:
                 for obj in self._broken_as_unavailable(_lines(r), "the run"):
                     if "ok" not in obj:
                         if isinstance(obj.get("log"), str):
                             on_log(redact_url(obj["log"]))
+                        elif isinstance(obj.get("warning"), str):
+                            text = redact_url(obj["warning"])
+                            if on_warning is not None:
+                                on_warning(text)
+                            else:
+                                on_log(f"warning: {text}")
                         elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
                             tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
                         elif isinstance(obj.get("utilization"), dict) and on_utilization is not None:
@@ -827,6 +853,10 @@ class Client:
                     if kind == "unavailable" and (e.get("busy") or text.startswith("worker busy: ")):
                         ra = e.get("retry_after")
                         raise WorkerBusy(text.removeprefix("worker busy: "), float(ra) if _number(ra, zero=True) else None)
+                    if cancelled is not None and cancelled.is_set():  # this side asked: not the worker's failure
+                        raise self._cancelled_here(cancelled, f"the worker stopped: {text}")
+                    if e.get("lease_expired") is True:
+                        raise LeaseExpired("failed", redact_url(f"remote worker: {text}"))
                     raise EngineError(
                         kind,
                         redact_url(f"remote worker: {e.get('message') or 'failed without a message'}"),
@@ -840,6 +870,10 @@ class Client:
                     self._discard_job(owner, job)
                 if not completed:
                     self.cancel_job(job)
+
+    def _cancelled_here(self, cancelled: threading.Event | None, detail: str) -> EngineError:
+        why = self._cancel_reasons.get(id(cancelled), "the run was cancelled")
+        return EngineError("failed", redact_url(f"cancelled by this Rushes ({why}): {detail}"))
 
     def _discard_job(self, owner: object, job: str) -> None:
         """Remove one registered job. Caller holds ``_jobs_lock``."""
@@ -893,11 +927,13 @@ class Client:
                 reason = e.message if isinstance(e, EngineError) else f"{type(e).__name__}: {e}"
                 log(redact_url(f"remote: cancelling job {job} failed ({reason}); {action}"))
 
-    def cancel_all(self, cancelled: threading.Event | None = None) -> None:
-        """Cancel one owner's current jobs and atomically close registration for calls sharing ``cancelled``."""
+    def cancel_all(self, cancelled: threading.Event | None = None, reason: str = "the run was cancelled") -> None:
+        """Cancel one owner's current jobs and atomically close registration for calls sharing ``cancelled``;
+        ``reason`` is what their errors say ("cancelled by this Rushes (<reason>)")."""
         owner = cancelled if cancelled is not None else self._unowned_jobs
         with self._jobs_lock:
             if cancelled is not None:
+                self._cancel_reasons.setdefault(id(cancelled), reason)
                 cancelled.set()
             jobs = list(self._jobs.get(owner, ()))
             for job in jobs:
@@ -1134,12 +1170,17 @@ class _TinyCall:
     error: BaseException | None = None
 
 
+class LeaseExpired(EngineError):
+    """The worker ended a job because its lease expired (no heartbeat in time) although this client did not cancel it:
+    `RemoteEngine` leases the request again instead of failing the stage."""
+
+
 class RemoteEngine:
     """Wraps a local engine: ``remote:<b>`` backends run on the worker, every other backend runs the local engine.
 
     ``policy`` says what a busy worker means (default ``fallback``: raise at once, as before K2; `select` passes the
     profile's), ``notify`` gets a line for the progress events, ``local`` are the local backends after the remote one
-    (the first is where a fallback goes, for the notice and its estimate)."""
+    (the first is where a fallback goes, for the notice and its estimate), ``warn`` gets the worker's warnings."""
 
     def __init__(
         self,
@@ -1149,23 +1190,25 @@ class RemoteEngine:
         policy: BusyPolicy | None = None,
         notify: Callable[[str], None] | None = None,
         local: Sequence[str] = (),
+        warn: Callable[[str], None] | None = None,
     ):
         self.inner = inner
         self.client = client
         self.policy = policy or BusyPolicy(mode="fallback")
         self.notify = notify or (lambda s: None)
+        self.warn = warn or (lambda s: None)
         self.local = tuple(local)
         self._tiny_lock = threading.Condition()
         self._tiny_pending: dict[tuple, list[_TinyCall]] = {}
         self._cancelled = threading.Event()
 
-    def cancel_all(self) -> None:
+    def cancel_all(self, reason: str = "the run was cancelled") -> None:
         """Stop this wrapper's current and not-yet-posted jobs, including a call still uploading its blobs."""
-        self.client.cancel_all(self._cancelled)
+        self.client.cancel_all(self._cancelled, reason)
 
     def _check_cancelled(self, ctx: EngineCtx) -> None:
         if self._cancelled.is_set() or ctx.cancelled():
-            raise EngineError("failed", "remote job was cancelled before it started")
+            raise self.client._cancelled_here(self._cancelled, "the remote job was cancelled before it started")
 
     def _on_wait(self, e: WorkerBusy, pause: float, left: float) -> None:
         msg = wait_message(e, pause, left)
@@ -1355,14 +1398,31 @@ class RemoteEngine:
             "params": ctx.params,
             "req": wire,
         }
-        requested_job = uuid.uuid4().hex
-        msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
         self._check_cancelled(ctx)
         run_kw: dict[str, Any] = {"wait_s": wait_s}
         run_kw["cancelled"] = self._cancelled
         if ctx.utilization is not None:
             run_kw["on_utilization"] = ctx.utilization
-        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), **run_kw)
+
+        def on_warning(s: str) -> None:  # the worker's own warning (VRAM pressure): a run warning, not just a log line
+            ctx.log(f"remote: warning: {s}")
+            self.warn(s)
+
+        run_kw["on_warning"] = on_warning
+        for attempt in range(LEASE_RETRIES + 1):
+            requested_job = uuid.uuid4().hex
+            msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
+            try:
+                r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), **run_kw)
+                break
+            except LeaseExpired as e:
+                # Both sides are alive (the worker answered, this client still wants the job), but heartbeats were
+                # late: lease the same request again under a new job id. Never a fallback to local backends.
+                if attempt == LEASE_RETRIES or self._cancelled.is_set() or ctx.cancelled():
+                    raise
+                on_warning(
+                    f"{e.message.removeprefix('remote worker: ')}; leasing it again (retry {attempt + 1} of {LEASE_RETRIES})"
+                )
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")
@@ -1412,6 +1472,7 @@ def wrap(
     notify: Callable[[str], None] | None = None,
     notices: list[dict] | None = None,
     probe: bool = False,
+    warn: Callable[[str], None] | None = None,
 ) -> tuple[Engine, tuple[str, ...]]:
     """``(engine, backends)`` with the configured worker's backend first, or unchanged when no worker applies.
 
@@ -1419,7 +1480,8 @@ def wrap(
     every engine local whatever the environment says; a non-empty family list restricts on top of
     ``RUSHES_REMOTE_FAMILIES`` (a family must be in both). ``policy`` (default ``fallback``) applies when the worker's
     health answers busy: wait for it, or keep the engine local with a ``remote_busy`` notice appended to ``notices``
-    (logged and sent to ``notify`` once per process), or raise `busy_failure`.
+    (logged and sent to ``notify`` once per process), or raise `busy_failure`. ``warn`` gets the worker's own
+    warnings during a job (its GPU memory is short, inference slowed down) for the run's warning events.
 
     ``probe`` (cache keys, `pipeline._engine_fp`): ask the health once, never wait, never fail. A busy worker keeps
     its remote backend in front, from its last known health answer (or as ``remote:<accel or gpu>`` without one), so
@@ -1431,7 +1493,7 @@ def wrap(
     m = engine.manifest
     pol = policy or BusyPolicy(mode="fallback")
     say = notify or (lambda s: None)
-    rem = RemoteEngine(engine, shared_client(cfg), policy=pol, notify=say, local=backends)
+    rem = RemoteEngine(engine, shared_client(cfg), policy=pol, notify=say, local=backends, warn=warn)
     if probe:
         try:
             rem.client.health()

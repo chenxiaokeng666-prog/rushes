@@ -258,9 +258,32 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   session (a run's pipelined pieces overlap); a job with a different configuration is told it is queued and waits,
   and on its turn the previous sessions are released before its own are built, so two configurations never compete
   for device memory. The worker log (stderr) has a line per job start and end with the GPU memory in use, and every
-  engine log line (per-piece timings, the fp16 self-check) prefixed with the job id.
-- **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
-  seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
+  engine log line (per-piece timings, the fp16 self-check) prefixed with the job id. A job that ends by cancellation
+  (client request, lease expired, client disconnected) or an error releases the sessions when no other job shares its
+  configuration, and logs the GPU memory after the release; a normal finish keeps them for the run's next piece.
+- **The batch follows free GPU memory.** A desktop GPU's memory is shared with its owner's apps, and on Windows a
+  batch that no longer fits does not fail: it spills into shared system memory and crawls (BiRefNet portrait fp16 at
+  batch 4 ran at about 26 s a frame instead of 1.5 s with 15.8 of 16 GB in use). When a matte job starts on CUDA the
+  worker reads the free device memory (`nvidia-smi --query-gpu=memory.free,memory.total`) and uses the largest batch,
+  up to the client's, whose frames fit it plus what its own session already holds, less a 1024 MiB margin
+  (`rushes.engines.matte.VRAM_MARGIN_MIB`). BiRefNet's estimate is about 2900 MiB a frame in fp16 and 5900 MiB in
+  fp32 at 1024 px, four times that at 2048 px (`matte_birefnet.BATCH_FRAME_MIB`). Every job logs
+  `inference batch N (requested M): F MiB free, ...`; a smaller batch, or not even one frame fitting, is also sent to
+  the client as a warning event of the matte stage (once per change, not per piece). The model is never switched on
+  the worker: that would change the result under the same cache key; choose `matte.params.model = "general-lite"` on
+  the client when the GPU is that short.
+- **A crawl halves the batch.** If inference stays slower than 5 s a frame for 30 s (`RUSHES_MATTE_SLOW_S_PER_FRAME`,
+  `RUSHES_MATTE_SLOW_SUSTAIN_S` on the worker; the first call at each batch width is warm-up and not counted), the
+  worker halves the batch for the rest of the job, down to 1, and sends the warning `matte on the remote GPU slowed
+  to X s/frame (likely VRAM pressure: N MiB free); batch 4 -> 2`. Later jobs of the same session keep the smaller
+  batch for 10 minutes. Frames are inferred independently, so the alpha does not depend on the batch.
+- **Leases and cancellation.** A protocol-3 client gives every job an id and a 90-second lease, renewed every 5
+  seconds (a client machine thrashing on memory once delayed its heartbeats past the old 20 s lease and failed a
+  matte 135 s into a piece). Heartbeats failing for half the lease log a warning. When the worker ends a job because
+  its lease expired and this client did not cancel it, the client leases the same request again under a new job id,
+  up to twice, with a warning event each time; it never falls back to a local backend for this. Errors name their
+  side: `worker ended the job: lease expired: no heartbeat for N s` (or `client request`, `client disconnected`), or
+  `cancelled by this Rushes (<why>)`. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
   trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed
   DELETE once, and never cancels another run that shares the process-global client. Thus lease expiry remains the
   backstop when DELETE fails. It stops matte decode and inference no later than the current model call plus the

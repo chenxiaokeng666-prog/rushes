@@ -29,6 +29,8 @@ import contextlib
 import contextvars
 import itertools
 import os
+import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
@@ -435,6 +437,7 @@ class Model:
     post: Callable[[object], np.ndarray] = lambda y: y  # type: ignore[assignment,return-value]
     parallel: int = 1  # ``run`` may be called from this many threads at once (CPU models with one instance each)
     batch: Callable[[list[object]], list[object]] | None = None  # one model call for an ordered frame batch
+    frame_mib: float = 0.0  # device memory one more frame in a batch costs (0: unknown, the batch is not planned)
 
 
 def _model(infer: Infer | Model) -> Model:
@@ -1190,6 +1193,105 @@ def matte_effective_batch(
     return max(1, min(cap, n_pre))
 
 
+# A remote worker's GPU is a desktop's (ADR 0011): the owner's browser, chat and games take device memory at any time.
+# An inference batch that no longer fits does not fail on Windows (WDDM), it spills into shared system memory and
+# crawls: BiRefNet portrait fp16 at batch 4 ran at about 26 s a frame instead of about 1.5 s with 15.8 of 16 GB used.
+# So the worker sizes the batch to the memory free when a job starts, and shrinks it when inference slows to a crawl.
+# Neither changes the alpha: every frame is inferred on its own, a batch only groups the calls.
+VRAM_MARGIN_MIB = 1024  # kept free beside the planned batch: cuDNN workspaces, arena rounding, the desktop's next tab
+SLOW_S_PER_FRAME = 5.0  # throughput floor: slower than this per frame (RUSHES_MATTE_SLOW_S_PER_FRAME) ...
+SLOW_SUSTAIN_S = 30.0  # ... for this long (RUSHES_MATTE_SLOW_SUSTAIN_S) halves the batch, down to 1
+SLOW_CAP_TTL_S = 600.0  # later jobs of the same session keep the shrunk batch this long, then plan from free memory again
+_clock = time.monotonic  # injectable for tests
+_PLAN_LOCK = threading.Lock()
+_HELD_MIB = 0.0  # the largest batch's memory planned since the sessions were built: their arena keeps it
+_SLOW_CAP: tuple[int, float] | None = None  # (batch, until): the batch a slow job shrank to
+_WARNED_PLAN: int | None = None  # the last reduced batch a warning was sent for (one warning per change, not per piece)
+
+
+@on_release
+def _forget_plans() -> None:
+    """The sessions (and their arenas) are gone: plan from scratch next time."""
+    global _HELD_MIB, _SLOW_CAP, _WARNED_PLAN
+    with _PLAN_LOCK:
+        _HELD_MIB, _SLOW_CAP, _WARNED_PLAN = 0.0, None, None
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+def plan_batch(requested: int, *, free_mib: int, frame_mib: float, held_mib: float = 0.0) -> tuple[int, str]:
+    """``(batch, reason)``: the largest inference batch up to ``requested`` whose frames fit the device memory free now
+    plus what this session's arena already holds (``held_mib``), less `VRAM_MARGIN_MIB`. At least 1; when not even one
+    frame fits, 1 with a reason that says so (it will spill and crawl; nothing smaller exists for this model)."""
+    room = free_mib + held_mib - VRAM_MARGIN_MIB
+    fits = int(room // frame_mib) if frame_mib > 0 else requested
+    held = f" + {held_mib:.0f} MiB this session holds" if held_mib else ""
+    facts = f"{free_mib} MiB free{held}, about {frame_mib:.0f} MiB a frame, {VRAM_MARGIN_MIB} MiB margin"
+    if fits < 1:
+        return 1, f"{facts}: less than one frame fits, so batch 1 (expect a crawl: close apps using the GPU)"
+    batch = max(1, min(requested, fits))
+    return batch, facts + ("" if batch == requested else f": batch {requested} -> {batch} so it fits")
+
+
+def _warn(ctx: EngineCtx, msg: str) -> None:
+    ctx.log(f"warning: {msg}")
+    if ctx.warn is not None:
+        ctx.warn(msg)
+
+
+def _vram_batch(ctx: EngineCtx, model: Model, batch: int) -> int:
+    """The worker's batch for this job on CUDA: the request's, capped by free device memory and a recent slow job."""
+    global _HELD_MIB, _WARNED_PLAN
+    from .. import hardware  # noqa: PLC0415
+
+    if model.frame_mib <= 0 or hardware.model_backend(ctx.backend) != "cuda" or batch < 1:
+        return batch
+    with _PLAN_LOCK:
+        cap = _SLOW_CAP if _SLOW_CAP is not None and _SLOW_CAP[1] > _clock() else None
+        held = _HELD_MIB
+    mem = hardware.gpu_memory_mib(ctx.backend)
+    if mem is None:
+        ctx.log(f"inference batch {batch}: free GPU memory unknown, not planned")
+        chosen, reason = batch, ""
+    else:
+        chosen, reason = plan_batch(batch, free_mib=mem[0], frame_mib=model.frame_mib, held_mib=held)
+        ctx.log(f"inference batch {chosen} (requested {batch}): {reason}")
+    if cap is not None and cap[0] < chosen:
+        ctx.log(f"inference batch {cap[0]}: kept from a job that slowed down")
+        return cap[0]
+    with _PLAN_LOCK:
+        _HELD_MIB = max(_HELD_MIB, chosen * model.frame_mib)
+        warn = mem is not None and (chosen < batch or chosen * model.frame_mib > mem[0] + held) and _WARNED_PLAN != chosen
+        if warn:
+            _WARNED_PLAN = chosen
+    if warn:
+        _warn(ctx, f"matte on the remote GPU: {reason}")
+    return chosen
+
+
+def _slowed(ctx: EngineCtx, per_frame: float, batch: int) -> int:
+    """The halved batch after a sustained crawl, remembered for this session's next jobs, and the warning."""
+    global _SLOW_CAP
+    from .. import hardware  # noqa: PLC0415
+
+    new = max(1, batch // 2)
+    with _PLAN_LOCK:
+        _SLOW_CAP = (new, _clock() + SLOW_CAP_TTL_S)
+    mem = hardware.gpu_memory_mib(ctx.backend)
+    free = f"{mem[0]} MiB free" if mem is not None else "free memory unknown"
+    _warn(
+        ctx,
+        f"matte on the remote GPU slowed to {per_frame:.1f} s/frame (likely VRAM pressure: {free}); batch {batch} -> {new}",
+    )
+    return new
+
+
 def matte_batch(ctx: EngineCtx) -> int:
     """The configured inference batch limit for this engine context."""
     return matte_batch_for_backend(ctx.backend)
@@ -1233,6 +1335,10 @@ def _run_matte_low_many(
     capacity = matte_effective_batch(side, lo[0] * lo[1], ctx.backend, limit=32)
     if batch > capacity:
         raise EngineError("bad_input", f"inference batch {batch} does not fit this worker's frame budget")
+    if model.batch is not None:
+        batch = _vram_batch(ctx, model, batch)
+    floor = _env_float("RUSHES_MATTE_SLOW_S_PER_FRAME", SLOW_S_PER_FRAME)
+    sustain = _env_float("RUSHES_MATTE_SLOW_SUSTAIN_S", SLOW_SUSTAIN_S)
     lift = _lift(model, lo)
     combined = ctx.scratch / ("alpha-lo.mkv" if len(requests) == 1 else "alpha-lo-all.mkv")
     counts = [0] * len(requests)
@@ -1263,22 +1369,39 @@ def _run_matte_low_many(
         pres = omap(pool, pre, prefetch(_timed(frames(), t, "decode"), n_dec), n_pre)
 
         def ran() -> Iterator[object]:
+            width = batch
+            slow_since: float | None = None  # when the current run of too-slow batches began (the model's own time)
+            warm = False  # the first call at a width is warm-up (cuDNN algorithm search, an fp16 check): not counted
+
             def inferred(xs: list[object]) -> Iterator[object]:
+                nonlocal width, slow_since, warm
                 _cancelled(ctx)
                 s = time.perf_counter()
                 gate = ctx.infer_lock if ctx.infer_lock is not None else nullcontext()
                 with gate:
                     _cancelled(ctx)
+                    c0 = _clock()  # inside the gate: waiting for another job's batch is not slowness
                     ys = model.batch(xs) if model.batch is not None and len(xs) > 1 else [model.run(x) for x in xs]
+                    c1 = _clock()
                 t.add("infer", time.perf_counter() - s)
                 if len(ys) != len(xs):
                     raise EngineError("failed", f"model returned {len(ys)} frames for an inference batch of {len(xs)}")
+                per_frame = (c1 - c0) / len(xs)
+                if not warm:
+                    warm = True
+                elif per_frame <= floor:
+                    slow_since = None
+                else:
+                    slow_since = c0 if slow_since is None else slow_since
+                    if c1 - slow_since >= sustain and width > 1 and model.batch is not None:
+                        width = _slowed(ctx, per_frame, width)
+                        slow_since, warm = None, False
                 yield from ys
 
             piece = -1
             xs: list[object] = []
             for next_piece, x in pres:
-                if xs and (next_piece != piece or len(xs) == batch):
+                if xs and (next_piece != piece or len(xs) >= width):
                     yield from inferred(xs)
                     xs = []
                 piece = next_piece

@@ -220,6 +220,7 @@ class EngineCtx:
     utilization: Callable[[str, dict], None] | None = None  # remote worker samples, when the protocol reports them
     infer_lock: Any = None  # a worker's GPU inference gate; local engines leave it unset
     cancelled: Callable[[], bool] = lambda: False  # a remote job's lease/cancel flag
+    warn: Callable[[str], None] | None = None  # a warning for the run's events (a worker relays it to the client)
     cache_material: dict[str, Any] = field(default_factory=dict)  # request-specific choices fixed before execution
 
 

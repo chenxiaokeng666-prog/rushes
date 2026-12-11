@@ -100,7 +100,9 @@ On a remote worker, dynamic BiRefNet exports infer ordered frames in batches. `R
 the limit (1-32); otherwise it is 4, or 8 on a GPU with at least 24 GB. Before inference, the model/source geometry
 and `RUSHES_MATTE_BUDGET_MB` reduce that limit to a deterministic effective width. Batch boundaries restart at each
 piece even when tiny pieces share a transport job. The effective width is part of the range-cache engine fingerprint
-and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
+and is recorded in `state.json` as `engines[].cache_material.inference_batch`. On a CUDA worker that width is an
+upper bound: the worker lowers it to what fits the GPU memory free when the job starts, and halves it when inference
+crawls under memory pressure, with a warning event either way (docs/remote-workers.md).
 
 CUDA uses full ONNX Runtime graph optimisation, TF32, `kSameAsRequested` arena growth and explicit input/output
 binding. `matte.params.cuda_algo = "exhaustive"` (default) lets cuDNN benchmark convolution algorithms for the best

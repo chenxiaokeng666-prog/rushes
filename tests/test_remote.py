@@ -1323,13 +1323,14 @@ def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
     with first.lock:
         first.deadline = time.monotonic() - 1
     first_thread.join(1)
-    assert not first_thread.is_alive() and first.reason == "lease expired" and "cancelled" in str(first_errors[0])
+    assert not first_thread.is_alive() and first.reason.startswith("lease expired: no heartbeat for ")
+    assert str(first_errors[0]).startswith("worker ended the job: lease expired")
     assert not w.gpu.locked() and not w.active
 
     second_thread, second_errors = started("2" * 32)
     assert w.cancel_job("2" * 32)
     second_thread.join(1)
-    assert not second_thread.is_alive() and "cancelled" in str(second_errors[0])
+    assert not second_thread.is_alive() and "worker ended the job: client request" in str(second_errors[0])
     assert not w.gpu.locked() and not w.active
 
 
