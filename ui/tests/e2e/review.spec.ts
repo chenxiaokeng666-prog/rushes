@@ -20,7 +20,7 @@ test('approve, reject, undo and note at the playhead, then save', async ({ page 
   await page.keyboard.press('Enter');
   await expect(page.getByText('Trim the breath here')).toBeVisible();
   await page.getByRole('button', { name: /^Save feedback/ }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Feedback saved' })).toBeVisible();
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Feedback saved' })).toBeVisible();
 });
 
 test('clicking a decision seeks the player and marks it current', async ({ page }) => {

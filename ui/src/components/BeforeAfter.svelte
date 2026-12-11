@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$lib/components/ui/button';
   import { app } from '../lib/app.svelte';
   import { fmtTime } from '../lib/runModel';
 
@@ -78,7 +79,7 @@
         <p class="m">{failed.message}</p>
         {#if failed.fix}<p class="fix">Fix: <code class="mono">{failed.fix}</code></p>{/if}
         {#if onstage && stage !== 'render'}
-          <button class="btn sm" onclick={() => onstage('render')}>Compare with the master instead</button>
+          <Button variant="outline" size="sm" onclick={() => onstage('render')}>Compare with the master instead</Button>
         {/if}
       </div>
     </div>
@@ -96,7 +97,7 @@
 
 <style>
   .ba { margin-bottom: 12px; }
-  .stack { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-md); overflow: hidden; background: #05060c; cursor: ew-resize; touch-action: none; user-select: none; }
+  .stack { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-md); overflow: hidden; background: #000000; cursor: ew-resize; touch-action: none; user-select: none; }
   img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; outline: none; opacity: 0; transition: opacity var(--m-base) var(--m-ease); }
   .ready img { opacity: 1; }
   .bar { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
@@ -108,7 +109,7 @@
     .bar::before { content: ''; position: absolute; top: 0; bottom: 0; left: 21px; width: 2px; background: #fff; box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
     .bar span { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
   }
-  .tag { position: absolute; top: 8px; font-size: var(--fs-xs); font-weight: 600; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(8, 9, 18, 0.72); color: #fff; }
+  .tag { position: absolute; top: 8px; font-size: var(--fs-xs); font-weight: 600; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(0, 0, 0, 0.72); color: #fff; }
   .tag.l { left: 8px; }
   .tag.r { right: 8px; }
   .cover { position: absolute; inset: 0; border-radius: 0; }

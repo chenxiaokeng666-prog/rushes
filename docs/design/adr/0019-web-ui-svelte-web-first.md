@@ -64,6 +64,20 @@ Two questions: which frontend stack, and whether the first deliverable is a desk
   CI; `scripts/licence_check_js.mjs` fails CI on any production dependency whose licence is not permissive. No
   telemetry anywhere (none of these tools sends any), no CDN, no network call except to the serve origin.
 
+## Amendment (2026-12-10): black and white, and component libraries
+The maintainer asked for a black-and-white look ("Don't do the purple stuff") and for proven open-source libraries
+instead of hand-rolled controls. Superseding the matching points above:
+- **Look:** one black-and-white theme with a light mirror; the purple accent and the alternate "Console" and
+  "Darkroom" token sets are removed. Primary actions are white on dark (black on light). The only hues are a restrained
+  red for errors and a muted amber for "needs attention" (DESIGN.md section 8.10).
+- **Components:** "no UI component library" is replaced by shadcn-svelte components on bits-ui primitives, Tailwind
+  CSS v4, Lucide icons and svelte-sonner (all MIT or ISC, exact versions, `scripts/licence_check_js.mjs`). Reason: their
+  accessible keyboard and focus behaviour (tabs, radio groups, dialogs, menus, sliders) is maintained upstream rather
+  than re-implemented here. Cost: the home page's JavaScript grows from about 73 kB to about 110 kB gzipped; the take
+  views and the new-project flow load on demand.
+- **Sources:** the player may now play a take's own files before a run exists (`/media/{take}/source/{name}`, Range
+  requests, confined to the take folder), so the preview is never an empty box. Rendered outputs stay the default.
+
 ## Alternatives considered
 - **React + Vite.** The largest ecosystem and equally permissive, but more runtime and more ceremony (memoisation,
   effects) for a live view; nothing here needs its ecosystem.
