@@ -126,7 +126,7 @@ def test_lip_sync_gate_uses_edl_presenter_when_talking_head_has_no_layout_appear
 
     monkeypatch.setattr("rushes.models.model_path", lambda _name: Path("face-landmarker.task"))
     monkeypatch.setattr("rushes.sync_probe.measure", measure)
-    profile = load("talking-head", hardware="cpu")
+    profile = load("talking-head", hardware="cpu", overrides=["picture.layout=pip"])
     ctx = Ctx(take=tmp_path / "take", outdir=tmp_path / "run", profile=profile)
     r = qa.QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
     r._arts |= {
@@ -136,6 +136,7 @@ def test_lip_sync_gate_uses_edl_presenter_when_talking_head_has_no_layout_appear
             "pieces": [{"rush": "main", "src0": 1.0, "src1": 9.0, "out0": 0.0, "out1": 8.0, "f0": 0, "f1": 240}],
         },
         "out/master.json": {"intro_frames": 0},
+        "work/picture.json": {"layout": "single"},
         "work/layout.json": {"appearances": []},
         "work/analysis.json": {
             "rushes": {
@@ -485,6 +486,16 @@ def test_qa_inputs_include_words_and_voice_when_present(ctx_factory):
     ctx.w("voice_edit.wav").write_bytes(b"RIFF")
     paths = st.input_paths(ctx)
     assert ctx.w("words_out.json") in paths and ctx.w("voice_edit.wav") in paths
+
+
+def test_qa_declares_lip_sync_fallback_inputs(ctx_factory):
+    from rushes.pipeline import load_stages
+
+    ctx = ctx_factory()
+    st = load_stages()["qa"]
+    assert {"work/analysis.json", "work/picture.json"} <= set(st.need_list(ctx.profile))
+    assert {ctx.w("analysis.json"), ctx.w("picture.json")} <= set(st.input_paths(ctx))
+    assert "picture.layout" in st.reads
 
 
 @pytest.mark.parametrize("stage", ["skin", "bokeh"])

@@ -567,7 +567,7 @@ def camoverlay(ctx: Ctx) -> None:
             geo_card = {"style": s, "crop": list(geo[s]["crop"]), "rect": [x, y, w, h], "shadow": bool(cfg.get("shadow", True))}
             cards_end[z], cards_start[a] = geo_card, geo_card
             log(f"camoverlay: {oid} {out0:.2f}-{out1:.2f} s {s} {side} ({z - a} frames)")
-    morphs = _morphs(ctx, morph, lay, cards_end, cards_start, placed, fps, (W, H), out_dir)
+    morphs = _morphs(ctx, morph, lay, cards_end, cards_start, placed, fps, (W, H), out_dir, tail_clone=tail_clone)
     for r in recs.values():
         r.pop("src", None)
     doc = {"reason": None, "style": style, "rush": cam_path.name, "role": role, "face_track": has_track}
@@ -600,6 +600,7 @@ def _morphs(
     fps: float,
     size: tuple,
     out_dir: Path,
+    tail_clone: int = TAIL_CLONE,
 ) -> list[dict]:
     """The transitions into and out of each face beat the layout stage handed over (``transition = camoverlay``): the
     card next to it grows into the full frame (or shrinks back), or, with no card shown there, the face fades in."""
@@ -628,6 +629,7 @@ def _morphs(
                         "frames": zz - aa,
                         "matrix": col.matrix,
                         "range": col.src_range,
+                        "tail_clone": TAIL_CLONE if retouched is not None else tail_clone,
                     }
                     covered.append((aa, zz, src))
             # An after-hook intro is a deliberate hole between EDL pieces.  The layout solver's sentence-sized beat

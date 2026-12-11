@@ -367,7 +367,8 @@ def lip_sync_ranges(layout: dict, fps: float, master_head_s: float) -> list[tupl
 def lip_sync_gate(r: QARun) -> None:
     """Probe the master's full-frame camera appearances; skip when no suitable face shot or landmarker exists."""
     layout = r.art("work/layout.json", "layout", {}) or {}
-    if not layout.get("appearances") and r.ctx.p("picture.layout", "single") == "single":
+    picture = r.art("work/picture.json", "picture", {}) or {}
+    if not layout.get("appearances") and picture.get("layout") == "single":
         analysis = r.art("work/analysis.json", "analysis", {}) or {}
         layout = {**layout, "appearances": edl_presenter_appearances(r.edl, analysis, r.fps)}
     ranges = lip_sync_ranges(layout, r.fps, master_offset_s(r.edl, r.master_json))
@@ -1184,7 +1185,7 @@ def _needs(profile: object) -> list[str]:
         "work/captions.json",
         "work/screen.json",
     ]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json", "work/analysis.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav", "work/voice.wav"]
     return [*fixed, "work/graphics.json", "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
@@ -1250,7 +1251,16 @@ def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav", "work/ingest.json"]
+    fixed += [
+        "work/audio.json",
+        "work/transcribe.json",
+        "work/mezz.json",
+        "work/picture.json",
+        "work/analysis.json",
+        "work/sfx.json",
+        "work/voice.wav",
+        "work/ingest.json",
+    ]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
     inputs = [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
@@ -1291,6 +1301,7 @@ def cleanup_after_pass(ctx: Ctx) -> None:
         "render.keep_mezzanine",
         *("shorts.enabled", "shorts.count", "shorts.fit", "stages.skip"),
         "audio.chain",
+        "picture.layout",
     ],
     inputs=_inputs,
     outputs=["out/qa.json"],
