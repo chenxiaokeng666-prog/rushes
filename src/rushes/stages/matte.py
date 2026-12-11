@@ -223,7 +223,7 @@ def _stabilize_foreground(
     static: list[bool],
     face: list[bool],
 ) -> dict:
-    """Union a static mask into one scoped alpha and clamp its marked pixels to the same value on every frame."""
+    """Union a static mask into one scoped alpha and measure the alpha written for its marked pixels."""
     from PIL import Image  # noqa: PLC0415
 
     w, h = size
@@ -231,11 +231,10 @@ def _stabilize_foreground(
     marked = full >= 0.5
     flips: list[float] = []
     areas: list[float] = []
-    flicker: list[float] = []
-    previous_on = previous_alpha = None
+    previous_on = None
 
     def frames():  # noqa: ANN202
-        nonlocal previous_on, previous_alpha
+        nonlocal previous_on
         for i, alpha in enumerate(read_alpha(src)):
             out = np.maximum(alpha, full)
             out[marked] = full[marked]
@@ -244,18 +243,29 @@ def _stabilize_foreground(
                 areas.append(float(on.mean()))
             if previous_on is not None and i < len(static) and static[i] and static[i - 1]:
                 flips.append(float(np.count_nonzero(on != previous_on)) / on.size)
-            if previous_alpha is not None and np.any(marked):
-                flicker.append(float(np.mean(np.abs(out[marked] - previous_alpha[marked]))))
-            previous_on, previous_alpha = on, out
+            previous_on = on
             yield out
 
     n = write_alpha(dst, frames(), size, fps)
+    pixels = int(np.count_nonzero(marked))
+    coverage: list[float] = []
+    flicker: list[float] = []
+    previous_alpha = None
+    for alpha in read_alpha(dst):
+        if pixels:
+            coverage.append(float(np.count_nonzero(alpha[marked] >= 0.5)) / pixels)
+            if previous_alpha is not None:
+                flicker.append(float(np.mean(np.abs(alpha[marked] - previous_alpha[marked]))))
+        previous_alpha = alpha
+    minimum = min(coverage) if coverage else 0.0
     return {
         "frames": n,
         "stability": round(float(np.mean(flips)), 5) if flips else None,
         "area": round(float(np.mean(areas)), 5) if areas else None,
         "foreground_flicker": round(float(np.mean(flicker)), 7) if flicker else 0.0,
-        "foreground_pixels": int(np.count_nonzero(marked)),
+        "foreground_pixels": pixels,
+        "foreground_coverage": round(minimum, 7),
+        "foreground_dropout": round(1.0 - minimum, 7),
     }
 
 

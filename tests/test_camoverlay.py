@@ -317,13 +317,16 @@ def test_geometry_and_static_alpha_qa_gates_reject_unplanned_changes_and_flicker
         "fps": 30.0,
         "overlays": [overlay, {**overlay, "id": "cam-1", "out0": 25.0, "box_px": [300, 0, 140, 100]}],
         "geometry_changes": [],
-        "alpha_stability": {"max_flicker": 0.01},
+        "alpha_stability": {"max_flicker": 0.01, "min_foreground_coverage": 0.0, "max_foreground_dropout": 1.0},
     }
     gates, info = camoverlay_gates(doc)
     assert gates == {"overlay_geometry_stable": False, "overlay_alpha_stable": False}
     assert info["overlay_geometry"]["unplanned"]
     doc["geometry_changes"] = [{"at": 25.0, "duration_s": 0.35, "ease": "cubic-in-out"}]
     doc["alpha_stability"]["max_flicker"] = 0.0
+    assert camoverlay_gates(doc)[0]["overlay_alpha_stable"] is False
+    doc["alpha_stability"]["min_foreground_coverage"] = 1.0
+    doc["alpha_stability"]["max_foreground_dropout"] = 0.0
     assert all(camoverlay_gates(doc)[0].values())
     doc["consistent"] = False
     assert camoverlay_gates(doc)[0] == {"overlay_alpha_stable": True}
@@ -522,6 +525,34 @@ def test_render_run_writes_exact_alpha_frames(tmp_path):
     a = _alpha_of(dst, 220, 120, 16)
     assert a[60, 90] > 250 and a[2, 2] < 3  # mid-span: opaque picture, clear outside the shadow
     assert _alpha_of(dst, 220, 120, 0).max() < 3  # pops in from nothing
+
+
+@ffmpeg_only
+def test_render_run_gives_a_one_frame_duration_two_eased_transition_frames(tmp_path, monkeypatch):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "color=c=white:s=40x24:r=30", "-frames:v", 4, "-pix_fmt", "yuv420p", cam)
+    run = {
+        "style": "rounded",
+        "size": [160, 90],
+        "fps": 30.0,
+        "box": [0, 0, 320, 180],
+        "overlay": [0, 20, 160, 90],
+        "crop": [0, 0, 40, 24],
+        "sources": [{"path": str(cam), "f0": 0, "frames": 4}],
+        "enter": False,
+        "exit": False,
+        "move": {"from": [0, 20], "to": [100, 20], "frames": 1, "ease": "cubic-in-out"},
+    }
+    positions = []
+    original = C.Styler.frame
+
+    def capture(self, cam, vis=1.0, matte=None, scale=1.0, at=None):  # noqa: ANN001,ANN202
+        positions.append(at)
+        return original(self, cam, vis, matte, scale, at)
+
+    monkeypatch.setattr(C.Styler, "frame", capture)
+    C.render_run(run, {**CFG, "morph_s": 0.0, "shadow": False}, tmp_path / "move.mov")
+    assert [round(p[0]) for p in positions[:3]] == [0, 50, 100]
 
 
 # ------------------------------------------------------------------------------------------------- the stage

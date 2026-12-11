@@ -770,8 +770,8 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
                 vis = visibility((base + j) / fps, dur, bool(run.get("enter")), bool(run.get("exit")), morph)
                 at = None
                 if move := run.get("move"):
-                    move_frames = max(1, int(move["frames"]))
-                    q = _ease(min(1.0, (base + j) / max(1, move_frames - 1)))
+                    move_frames = max(2, int(move["frames"]))
+                    q = _ease(min(1.0, (base + j) / move_frames))
                     at = tuple(float(a) + q * (float(b) - float(a)) for a, b in zip(move["from"], move["to"], strict=True))
                 yield styler.frame(cam, vis, next(mattes) if mattes is not None else None, at=at)
 
