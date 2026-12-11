@@ -84,17 +84,70 @@ non-interactive, every result is a file, and every model output is checked by co
 - **Inspectable.** Every stage writes its artifacts (transcript, flags, EDL, audio report, QA report) and an editable
   timeline (`.otio` or `.edl`) you can open in Resolve, Premiere or Kdenlive.
 
+## Install
+
+Rushes needs Python 3.11 or newer (Debian 12, Ubuntu 24.04 and later ship it) and FFmpeg on your `PATH`. Install
+FFmpeg and pipx first, then open a new terminal:
+
+```bash
+sudo apt install ffmpeg pipx && pipx ensurepath   # Debian, Ubuntu
+```
+
+On macOS, Homebrew's plain `ffmpeg` has no subtitle renderer (libass) for burned-in captions; `ffmpeg-full` has it
+but is not on your `PATH` by itself:
+
+```bash
+brew install ffmpeg-full pipx && pipx ensurepath
+echo 'export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"' >> ~/.zprofile
+```
+
+```powershell
+winget install Gyan.FFmpeg
+winget install Python.Python.3.13
+# open a new PowerShell, then:
+py -m pip install --user pipx
+py -m pipx ensurepath
+```
+
+Then any one of:
+
+```bash
+pipx install rushes                                     # its own environment, `rushes` on your PATH
+uvx rushes --help                                       # run it without installing (needs uv)
+docker run --rm ghcr.io/jordanallenlewis/rushes --help  # CPU image: FFmpeg and transcription included
+```
+
+> [!NOTE]
+> PyPI (`pipx install rushes`, `uvx rushes`) and the container image are published from the first release on. Until
+> then, install from a clone (needs git: `sudo apt install git` on Debian and Ubuntu):
+>
+> ```bash
+> git clone https://github.com/jordanallenlewis/rushes && cd rushes
+> pipx install --editable ".[asr,align]"
+> ```
+
+Optional engines are extras: `pipx install "rushes[asr,align]"` (the Quickstart's set), or `matte`, `face`, `graphics`,
+`ocr`, `publish`, `serve`, `all` ([docs/hardware.md](docs/hardware.md)); with uv, `uvx --from "rushes[asr,align]" rushes`.
+The container keeps your footage under `/work` and downloaded models in `/cache`:
+
+```bash
+docker run --rm -v "$PWD/my-take:/work/my-take" -v rushes-cache:/cache \
+  ghcr.io/jordanallenlewis/rushes run my-take --profile talking-head
+```
+
+It runs as uid 1000; add `--user "$(id -u):$(id -g)"` if your files belong to another user.
+
 ## Quickstart
 
 ```bash
-pip install "rushes[asr,align]"    # faster-whisper (or whisper.cpp, docs/stages/transcribe.md) + the filler aligner
+pipx install "rushes[asr,align]"   # faster-whisper (or whisper.cpp, docs/stages/transcribe.md) + the filler aligner
                                    # extras: matte, face, graphics, ocr, publish, or all (docs/hardware.md)
 rushes models fetch --core         # the core models (about 400 MB): face finding, the filler-cut aligner
 rushes doctor                      # ffmpeg, encoders that actually work, GPUs, optional tools
 rushes run ./my-take --profile talking-head
 ```
 
-Prefer a window? `pip install "rushes[serve]"`, then `rushes serve --open` opens the studio in your browser: follow the
+Prefer a window? `pipx install "rushes[asr,align,serve]"`, then `rushes serve --open` opens the studio in your browser: follow the
 run, steer every decision with the agent, and sign off ([docs/how-to/gui.md](docs/how-to/gui.md), including the
 trusted-LAN option).
 

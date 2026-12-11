@@ -25,6 +25,10 @@ if [[ -n "${RUSHES_SCRUB_EXTRA:-}" && -f "$RUSHES_SCRUB_EXTRA" ]]; then
   while IFS= read -r l; do [[ -n "$l" && "$l" != \#* ]] && P+=("$l"); done < "$RUSHES_SCRUB_EXTRA"
 fi
 pat=$(IFS='|'; echo "${P[*]}")
+# The project's own public addresses (repository, raw files, container image) carry the account name; they are the only
+# allowed form of it. Exact-match only: any other use of the name still fails.
+OWN='(github\.com|raw\.githubusercontent\.com|ghcr\.io)/''jor''danallenlewis/rushes(\.git)?([/#:@"'"'"'`)>[:space:]]|$)'
+own() { sed -E "s,${OWN},<repo>\\3,Ig"; }
 
 # Test fixtures that exist to exercise the secret scanner are allowed their fake keys only.
 mapfile -t files < <(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -type f -not -path './.git/*')
@@ -32,7 +36,7 @@ fail=0
 for f in "${files[@]}"; do
   [[ -f "$f" ]] || continue
   case "$f" in *.mp4|*.wav|*.jpg|*.png|*.webp|*.gif|*.onnx|*.bin) continue;; esac
-  hits=$(grep -nIiE "$pat" "$f" || true)
+  hits=$(grep -nIiE "$pat" "$f" | own | grep -iE "$pat" || true)
   if [[ "$f" == tests/test_lint_scan.py || "$f" == src/rushes/stages/scan.py ]]; then
     hits=$(grep -viE 'AKIA|BEGIN|gh\[|sk-ant|github_pat' <<<"$hits" || true)
   fi
@@ -52,7 +56,7 @@ if [[ "${1:-}" == "--history" ]]; then
   revs=$(git rev-list --all)
   hist=$(git grep -nIiE "$pat" $revs -- . ':!*.mp4' ':!*.wav' ':!*.jpg' ':!*.png' ':!*.webp' ':!*.gif' 2>/dev/null \
     | grep -vE '^[0-9a-f]{40}:(tests/test_lint_scan\.py|src/rushes/stages/scan\.py):.*(AKIA|BEGIN|gh\[|sk-ant|github_pat)' \
-    | cut -d: -f2- | sort -u || true)
+    | cut -d: -f2- | own | grep -iE "$pat" | sort -u || true)
   if [[ -n "$hist" ]]; then echo "history:"; sed 's/^/  /' <<<"$hist"; fail=1; fi
   msgs=$(git log --all --format='%H %B' | grep -nIiE "$pat|co-authored-by|generated with|claude-session" || true)
   if [[ -n "$msgs" ]]; then echo "commit messages:"; sed 's/^/  /' <<<"$msgs"; fail=1; fi

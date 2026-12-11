@@ -1,32 +1,167 @@
 name: Fresh install
-# Resolves every dependency to its newest allowed release (ignoring uv.lock), as a new user's
-# `pip install "rushes[asr]"` would, so an upstream release that breaks a clean install shows up here
-# before a user hits it. Runs the suite plus a real faster-whisper (tiny) transcription.
+# What a new user gets. Two parts:
+# - fresh: resolves every dependency to its newest allowed release (ignoring uv.lock), as a new user's
+#   `pip install "rushes[asr]"` would, so an upstream release that breaks a clean install shows up here before a user
+#   hits it. Runs the suite plus a real faster-whisper (tiny) transcription.
+# - wheel: builds the wheel once, then on Linux, macOS (arm64) and Windows, for every supported Python, installs it
+#   the three documented ways (a clean venv with pip, pipx, uvx) and runs `rushes --version`, `rushes doctor` and the
+#   README's first run on the CC0 sample take, CPU only.
+# Kept cheap: nightly, on tags, and on pull requests / main pushes that touch packaging.
 on:
-  push: {branches: [main]}
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:  # tag pushes ignore path filters
+      - pyproject.toml
+      - uv.lock
+      - hatch_build.py
+      - scripts/build-constraints.txt
+      - components/registry.yaml
+      - ui/package.json
+      - ui/package-lock.json
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/fresh-install.yml
+      - .github/workflows/release.yml
+  pull_request:
+    paths:
+      - pyproject.toml
+      - uv.lock
+      - hatch_build.py
+      - scripts/build-constraints.txt
+      - components/registry.yaml
+      - ui/package.json
+      - ui/package-lock.json
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/fresh-install.yml
+      - .github/workflows/release.yml
   schedule: [{cron: "41 5 * * *"}]
   workflow_dispatch:
 permissions: {}
+concurrency:
+  group: fresh-install-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   fresh:
     runs-on: ubuntu-latest
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
-        with: {python-version: "3.13"}
+        with: {python-version: "3.13", enable-cache: false}  # a fresh install: nothing from a cache
       - name: System tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
       - name: Install with a fresh resolve (newest allowed versions, no lock)
         run: uv sync --group dev --extra asr --extra serve --upgrade
       - name: Installed versions
         run: uv pip list
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with: {node-version: "22"}
-      - name: Build the wheel (with the web UI) and check it ships rushes/data/ui
-        run: |
-          uv build --wheel -o dist-wheel
-          if [ -f ui/package.json ]; then unzip -l dist-wheel/*.whl | grep -q 'rushes/data/ui/index.html'; fi
       - name: Tests, with the real ASR smoke test
         env: {RUSHES_ASR_SMOKE: "1"}
         run: uv run pytest -q -n auto
+
+  build:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with: {enable-cache: false}
+      # setup-node v4 caches only when `cache:` is set; it is not.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0  # zizmor: ignore[cache-poisoning]
+        with: {node-version: "22.24.0"}
+      - name: Build the sdist and the wheel from it (with the web UI); check both
+        run: |
+          uv build -o dist --build-constraint scripts/build-constraints.txt --require-hashes
+          unzip -l dist/*.whl | grep -q 'rushes/data/ui/index.html'
+          uvx --from 'twine==7.0.0' twine check --strict dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: wheel, path: dist/*.whl, if-no-files-found: error, retention-days: 7}
+
+  wheel:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]  # macos-latest is arm64
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]   # requires-python >= 3.11, every released minor
+    defaults: {run: {shell: bash}}
+    env: {PYTHONUTF8: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1"}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {persist-credentials: false, sparse-checkout: examples/sample-take}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: wheel, path: dist/}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: py
+        with: {python-version: "${{ matrix.python }}", allow-prereleases: true}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with: {enable-cache: false}
+      - name: ffmpeg from the OS package manager
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg ;;
+            macOS) brew install ffmpeg-full && echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH" ;;  # plain ffmpeg has no libass
+            Windows) choco install ffmpeg -y --no-progress && echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH" ;;
+          esac
+      - name: ffmpeg version
+        run: ffmpeg -hide_banner -version | head -1
+      - name: Find the wheel
+        run: echo "WHEEL=$(ls "$PWD"/dist/rushes-*.whl)" >> "$GITHUB_ENV"
+
+      - name: pip into a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$RUNNER_TEMP/venv/Scripts"; else bin="$RUNNER_TEMP/venv/bin"; fi
+          "$bin/python" -m pip install "$WHEEL"
+          echo "VENV_BIN=$bin" >> "$GITHUB_ENV"
+      - name: pipx install
+        env:
+          PIPX_HOME: ${{ runner.temp }}/pipx
+          PIPX_BIN_DIR: ${{ runner.temp }}/pipx-bin
+          PY: ${{ steps.py.outputs.python-path }}
+        run: |
+          python -m pip install --user -q pipx
+          python -m pipx install --python "$PY" "$WHEEL"
+          "$PIPX_BIN_DIR/rushes" --version
+      - name: uvx
+        env: {PY: "${{ steps.py.outputs.python-path }}"}
+        run: uvx --python "$PY" --from "$WHEEL" rushes --version
+
+      - name: rushes --version
+        run: |
+          v="$("$VENV_BIN/rushes" --version)"; echo "$v"
+          want="$(basename "$WHEEL" | cut -d- -f2)"
+          [ "$v" = "rushes $want" ] || { echo "expected 'rushes $want'"; exit 1; }
+      - name: rushes doctor
+        run: '"$VENV_BIN/rushes" doctor'
+      - name: First run on the CC0 sample take (README), CPU only
+        # FFmpeg 9.1 (Homebrew, Windows builds) hangs in the AAC encode: issue #11. Non-blocking there until fixed.
+        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+        timeout-minutes: 10
+        run: |
+          cp -R examples/sample-take "$RUNNER_TEMP/sample-take"
+          "$VENV_BIN/rushes" run "$RUNNER_TEMP/sample-take" --profile talking-head --hardware cpu
+          out="$RUNNER_TEMP/sample-take/_rushes/talking-head/out"
+          ls -l "$out"
+          test -s "$out/master.mp4" && test -s "$out/qa.json" && test -s "$out/captions.srt"
+      - name: The full README Quickstart (asr + align extras, core models, transcribing the take itself), one cell
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: |
+          "$VENV_BIN/python" -m pip install "${WHEEL}[asr,align]"
+          "$VENV_BIN/rushes" models fetch --core
+          cp -R examples/sample-take "$RUNNER_TEMP/my-take" && rm "$RUNNER_TEMP/my-take/transcript.json"
+          "$VENV_BIN/rushes" run "$RUNNER_TEMP/my-take" --profile talking-head
+          test -s "$RUNNER_TEMP/my-take/_rushes/talking-head/out/master.mp4"
+      - name: Upload the run's reports on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fresh-${{ matrix.os }}-${{ matrix.python }}
+          path: ${{ runner.temp }}/sample-take/_rushes/talking-head/out/*.json
+          if-no-files-found: ignore
