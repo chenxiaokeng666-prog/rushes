@@ -90,7 +90,7 @@ test('the waveform shows the take audio at once, labelled, and the mix once ther
   await expect(page.getByTestId('wave-from')).toHaveText('source audio');
   await page.goto('#/take/sample-take/talking-head/review');
   await expect(page.locator('.wave svg path')).toBeVisible();
-  await expect(page.getByTestId('wave-from')).toHaveCount(0);
+  await expect(page.getByTestId('wave-from')).toHaveText('mixed audio');
 });
 
 test('a take with no audio says so instead of waiting for a mix', async ({ page }) => {

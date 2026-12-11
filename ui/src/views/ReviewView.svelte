@@ -22,6 +22,8 @@
     gripX,
   } from '../lib/arrange';
   import type { MoveEntry } from '../lib/types';
+  import { MediaQuery } from 'svelte/reactivity';
+  import MobileSheet from '../components/MobileSheet.svelte';
 
   let { s }: { s: Session } = $props();
 
@@ -41,6 +43,8 @@
   let arrange = $state(false);
   let editCuts = $state(false);
   let saving = $state(false);
+  let decisionsOpen = $state(false);
+  const mobile = new MediaQuery('(max-width: 1099px)');
 
   const list = $derived(pack ? decisions(pack) : []);
   const cur = $derived(currentIndex(list, t, kinds ?? undefined));
@@ -564,7 +568,7 @@
               {/if}
               {#each activeBoxes as b (b.id)}
                 {@const bx = live[b.id] ?? b.box}
-                <div class="box" class:edit={arrange} class:held={drag?.id === b.id} class:moved={s.changes.some((c) => c.id === b.id)} style="left:{bx.x * 100}%;top:{bx.y * 100}%;width:{bx.w * 100}%;height:{bx.h * 100}%">
+                <div class="box" class:edit={arrange} class:graphic={b.ar?.kind === 'graphic'} class:held={drag?.id === b.id} class:moved={s.changes.some((c) => c.id === b.id)} style="left:{bx.x * 100}%;top:{bx.y * 100}%;width:{bx.w * 100}%;height:{bx.h * 100}%">
                   <span>{b.label}{#if arrange && b.ar}{' · '}{placeLabel(placeOf(b) ?? '')}{/if}</span>
                   {#if arrange && b.ar}
                     <button class="move" aria-label="Place {b.label}: {placeLabel(placeOf(b) ?? '')}; drag, or arrow keys" onpointerdown={(e) => boxDown(e, b, 'move')} onkeydown={(e) => boxKey(e, b)}></button>
@@ -620,9 +624,12 @@
           </ul>
         {/if}
         <ShapePanel {s} current={curD} {fps} ondraft={() => { draftOk = true; draftN++; source = 'draft'; }} />
+        {#if mobile.current}
+          <Button class="decision-trigger" variant="outline" onclick={() => (decisionsOpen = true)}><Icon name="sliders" />Decisions <span class="num">{list.length}</span></Button>
+        {/if}
       </div>
 
-      <DecisionList {list} current={cur} fb={s.fb} bind:kinds onseek={(d) => seek(d.t0 + 0.001)} {onvote} />
+      {#if !mobile.current}<DecisionList {list} current={cur} fb={s.fb} bind:kinds onseek={(d) => seek(d.t0 + 0.001)} {onvote} />{/if}
     </div>
   {/if}
 
@@ -643,6 +650,12 @@
     }}
   />
 </div>
+
+{#if mobile.current}
+  <MobileSheet bind:open={decisionsOpen} title="Decisions" description="Review, approve or reject each editing choice">
+    <DecisionList {list} current={cur} fb={s.fb} bind:kinds onseek={(d) => { seek(d.t0 + 0.001); decisionsOpen = false; }} {onvote} />
+  </MobileSheet>
+{/if}
 
 <style>
   .review { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; height: 100%; min-height: 0; }
@@ -720,9 +733,12 @@
   .notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
   .notes li { display: flex; align-items: center; gap: 10px; padding: 4px 8px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); font-size: var(--fs-sm); }
   .notes li span { flex: 1; }
+  :global(.decision-trigger) { width: 100%; min-height: 48px; }
   @media (pointer: coarse) {
     .note input { min-height: 44px; }
     .zoomer :global([data-slot='button']) { min-width: 44px; min-height: 44px; }
+    /* A short lower-third box cannot hold its 44 px target clear of the captions grip. */
+    .box.graphic .move { top: auto; bottom: calc(100% + 8px); width: 44px; height: 44px; transform: none; }
   }
   @media (max-width: 1099px) {
     .review { height: auto; grid-template-rows: auto auto auto; }
@@ -733,11 +749,16 @@
     .stage { width: 100%; flex: none; }
   }
   @media (max-width: 600px) {
+    .review { gap: 10px; }
+    .toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .toolbar > :global(:first-child) { grid-column: 1 / -1; }
     .toolbar > .sp { display: none; }
+    .toolbar > :global([data-slot='button']) { width: 100%; }
     .ctrl { flex-wrap: wrap; gap: 6px; }
     .ctrl > .sp { display: none; }
     .zoom { margin-left: auto; }
     .note { flex-wrap: wrap; padding: 8px; }
     .note input { min-width: 160px; }
+    .player { padding: 6px; }
   }
 </style>

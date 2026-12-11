@@ -400,10 +400,16 @@ export function withStatus(r: RunView, stages: Record<string, { status: string; 
     const st = stages?.[n];
     const s = stage(n, i);
     if (st?.status === 'done' || st?.status === 'failed') s.status = st.status;
+    else if (st?.status === 'skipped') {
+      s.status = 'done';
+      s.cache = 'skip';
+    }
+    // A stage present in full status but absent from this run_start was carried through a partial re-run.
+    if (s.status === 'done' && !s.cache) s.cache = 'hit';
     if (typeof st?.secs === 'number') s.secs = st.secs;
     out[n] = s;
   });
-  return { ...r, order, stages: out };
+  return { ...r, order, stages: out, doneCount: order.filter((n) => out[n].status === 'done').length };
 }
 
 // ---- SCHED lanes (GUI2). `lane` / `waits_on` arrive on progress and considering events and in run state.
@@ -436,7 +442,11 @@ export function withSchedStatus(
   deps?: unknown,
   mode?: unknown,
 ): RunView {
-  const statusDeps = r.deps === null ? dependencyGraph(deps, r.order) : r.deps;
+  const fromStatus = dependencyGraph(deps, r.order);
+  // A stage-only re-run carries a deliberately small graph in run_start. Status describes the whole pipeline;
+  // merge the two so the strip still shows the untouched cached branches. Full status wins for shared nodes: a
+  // one-stage run_start deliberately has no selected parents, but render still belongs after its full-pipeline needs.
+  const statusDeps = fromStatus ? { ...(r.deps ?? {}), ...fromStatus } : r.deps;
   const statusMode = r.mode === null && typeof mode === 'string' ? mode : r.mode;
   if (!stages) return statusDeps === r.deps && statusMode === r.mode ? r : { ...r, deps: statusDeps, mode: statusMode };
   let out: Record<string, StageView> | null = null;

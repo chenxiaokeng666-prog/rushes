@@ -32,9 +32,8 @@ export class Session {
   sources = $state<Source[]>([]);
   edl = $state<Edl | null>(null);
   peaks = $state<Peaks | null>(null);
-  /** The waveform: loading, drawn (`peaks`), `none` (the take has no audio), or `later` (an older serve draws it
-   * only from the mix). */
-  peaksState = $state<'loading' | 'ready' | 'none' | 'later'>('loading');
+  /** The waveform: loading, drawn (`peaks`), `none` (the take has no audio), or unavailable on an older serve. */
+  peaksState = $state<'loading' | 'ready' | 'none' | 'unavailable'>('loading');
   active = $state<Run | null>(null);
   lastSecs = $state<Record<string, number>>({});
   loadError = $state<{ status: number; message: string; fix: string } | null>(null);
@@ -141,7 +140,7 @@ export class Session {
       }
       if (e.type === 'run_start') this.frames.reset(e.run);
       else if (e.type === 'frame') this.frames.onFrame(e);
-      if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'render', 'captions'].includes(e.stage))) ended = true;
+      if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'audio', 'render', 'captions'].includes(e.stage))) ended = true;
     }
     this.run = r;
     this.agent = a;
@@ -194,7 +193,7 @@ export class Session {
       this.peaksState = 'ready';
     } else if (!this.peaks) {
       const msg = peaks.reason instanceof ApiError ? (peaks.reason.envelope?.error?.message ?? '') : '';
-      this.peaksState = /no audio track/i.test(msg) ? 'none' : peaks.reason instanceof ApiError && peaks.reason.status === 404 ? 'later' : 'loading';
+      this.peaksState = /no audio track/i.test(msg) ? 'none' : peaks.reason instanceof ApiError && peaks.reason.status === 404 ? 'unavailable' : 'loading';
     }
     await this.refreshRun();
   }

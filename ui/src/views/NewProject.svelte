@@ -548,10 +548,28 @@
   .sum dt { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.06em; color: var(--c-faint); font-weight: 600; }
   .sum dd { margin: 4px 0 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 760px) {
-    .np { padding: 0 16px 32px; }
-    .step { padding: 18px; }
+    .np { padding: 0 max(12px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+    .top { margin-bottom: 14px; }
+    .step { padding: 16px 14px; }
     .two, .sum { grid-template-columns: 1fr; }
-    .stepper li + li::before { width: 12px; }
+    .stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-bottom: 12px; }
+    .stepper li { position: relative; min-width: 0; flex-direction: column; gap: 4px; text-align: center; font-size: var(--fs-xs); }
+    .stepper li + li::before { position: absolute; width: calc(25vw - 34px); transform: translate(calc(-50% - 12px), 12px); }
+    .stepper .lab { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+    .row { display: grid; grid-template-columns: 1fr; }
+    .row :global([data-slot='button']) { margin-top: 0; width: 100%; }
+    .field { min-width: 0; }
+    .drop { min-height: 156px; padding: 18px; }
+    .copy { padding: 14px; }
+    .path { align-items: stretch; }
+    .path code { min-height: 44px; }
+    .files li { flex-wrap: wrap; }
+    .files .nm { flex-basis: calc(100% - 30px); }
+    .files :global([role='progressbar']) { order: 5; width: 100%; }
+    .files .st { min-width: 0; }
+    .nav { flex-wrap: wrap; }
+    .nav > :global([data-slot='button']) { min-width: 112px; }
+    :global(.profiles), .qs { grid-template-columns: 1fr; }
   }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
 </style>

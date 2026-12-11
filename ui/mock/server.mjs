@@ -110,7 +110,7 @@ function within(base, rel) {
   const p = path.resolve(base, rel);
   return p === base || p.startsWith(base + path.sep) ? p : null;
 }
-const MIME = { '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.json': 'application/json', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+const MIME = { '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 function sendFile(req, res, file, extraHeaders = {}) {
   const st = fs.statSync(file);
   const type = MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';

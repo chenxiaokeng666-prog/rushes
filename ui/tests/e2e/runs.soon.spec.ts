@@ -18,8 +18,8 @@ test('a run stopped by a restart says so plainly and resumes; while it runs, the
   const other = page.getByRole('status').filter({ hasText: 'A run is going on this take' });
   await expect(other).toContainText('screen-tutorial');
   await page.getByRole('button', { name: /^Run: talking-head/ }).click();
-  await expect(page.getByRole('option').first()).toContainText('screen-tutorial');
-  await expect(page.getByRole('option').first()).toContainText('Live');
+  await expect(page.getByRole('menuitem').first()).toContainText('screen-tutorial');
+  await expect(page.getByRole('menuitem').first()).toContainText('Live');
   await page.keyboard.press('Escape');
 
   // The take list leads its card with the running run.

@@ -271,7 +271,14 @@ paths:
       description: Without `profile`, P is the profile of this server's newest running run for the take, else its most recently modified run folder, else `talking-head`.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
-        "200": {$ref: "#/components/responses/Envelope"}
+        "200":
+          description: "envelope; data is the typed pipeline state, including the dependency graph and live placement"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: {data: {$ref: "#/components/schemas/Status"}}
         "400": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/run:
@@ -758,6 +765,33 @@ components:
         force: {type: boolean}
         no_signoff: {type: boolean}
         signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
+    Status:
+      type: object
+      required: [schema, take, profile, stages]
+      properties:
+        schema: {type: string}
+        take: {type: string}
+        profile: {type: string}
+        stages:
+          type: object
+          additionalProperties:
+            type: object
+            required: [status]
+            additionalProperties: true
+            properties:
+              status: {type: string, description: "waiting | running | done | failed (older state files may use another additive value)"}
+              secs: {type: number}
+              lane: {type: [string, "null"], description: "scheduler lane/device placement, such as local-cpu or worker-5080"}
+              waits_on: {type: array, items: {type: string}, description: "stages or resources currently keeping this stage queued"}
+        schedule:
+          type: object
+          required: [deps]
+          properties:
+            mode: {type: [string, "null"], description: "dag or serial"}
+            deps:
+              type: object
+              description: "the pipeline DAG: every stage maps to the stages that must finish before it can start"
+              additionalProperties: {type: array, items: {type: string}}
     Run:
       type: object
       required: [run_id, state, take, profile]

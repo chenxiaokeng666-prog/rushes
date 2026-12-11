@@ -45,11 +45,11 @@ test('outputs: master, Shorts, thumbnails, title and captions, each with downloa
 test('run switcher: every run of the take with its profile, status and time, newest first (#16)', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await page.getByRole('button', { name: /^Run: talking-head/ }).click();
-  const list = page.getByRole('listbox', { name: 'Runs of this take' });
-  const opts = list.getByRole('option');
+  const list = page.getByRole('menu', { name: 'Runs of this take' });
+  const opts = list.getByRole('menuitem');
   await expect(opts).toHaveCount(2);
   await expect(opts.nth(0)).toContainText('talking-head');
-  await expect(opts.nth(0)).toHaveAttribute('aria-selected', 'true');
+  await expect(opts.nth(0)).toHaveAttribute('aria-current', 'true');
   await expect(opts.nth(1)).toContainText('screen-tutorial');
   await expect(opts.nth(1)).toContainText(/Stopped · .*ago/);
   await page.keyboard.press('Escape');

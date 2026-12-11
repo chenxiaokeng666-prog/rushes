@@ -23,7 +23,7 @@
   let clock = $state(Date.now() / 1000);
 
   // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
-  const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
+  const r = $derived(withSchedStatus(withStatus(s.run, s.status?.stages), s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
   // The lane view is for a run in progress; after it, the Device card sums up where stages ran.
   const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
   const cur = $derived(leadStage(r, s.lastSecs));
@@ -32,6 +32,15 @@
   const eta = $derived(runEta(r, s.lastSecs, liveNow));
   const stageLeft = $derived(cur ? stageEta(cur, s.lastSecs, liveNow) : null);
   const speed = $derived(cur ? stageSpeed(cur, s.lastSecs, liveNow) : null);
+  const activeNames = $derived(new Set(s.run.order));
+  const completion = $derived.by(() => {
+    const total = r.order.length;
+    const rerun = r.order.filter((n) => activeNames.has(n)).length;
+    const cached = r.order.filter((n) => !activeNames.has(n) && r.stages[n].status === 'done').length;
+    if (r.ended && total && rerun < total && cached) return `${total} stages: ${cached} cached, ${rerun} re-run in ${fmtSecs(r.secs)}`;
+    if (r.ended) return `${r.doneCount} of ${total} stages in ${fmtSecs(r.secs)}`;
+    return `${r.doneCount} of ${total} stages done`;
+  });
   // Null (indeterminate) only while a run is starting; idle with no run is an empty ring.
   const overall = $derived(overallProgress(r, s.lastSecs));
   const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
@@ -165,7 +174,7 @@
 {:else}
   <div class="run">
     {#if r.order.length}
-      <Stepper run={withStatus(r, s.status?.stages)} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
+      <Stepper run={r} {selected} lastSecs={s.lastSecs} now={liveNow} onselect={(n) => (selected = selected === n ? null : n)} />
     {:else if s.conn === 'live' || s.conn === 'norun'}
       <div class="panel norun">No run yet for this profile: the pipeline's stages appear here as soon as it starts.</div>
     {:else}
@@ -217,8 +226,7 @@
             <h2>{cur ? headline(cur.name) : r.ended ? (r.ok ? 'All done' : `Stopped at ${r.failed ?? 'a stage'}`) : s.active ? 'Starting' : 'Idle'}</h2>
             <p>
               {#if cur}{cur.pieces ? `piece ${(cur.piece ?? 0) + 1} of ${cur.pieces} · ` : ''}{cur.layer} layer · stage {cur.index + 1} of {r.order.length}
-              {:else if r.ended}{r.doneCount} of {r.order.length} stages in {fmtSecs(r.secs)}
-              {:else}{r.doneCount} of {r.order.length} stages done{/if}
+              {:else}{completion}{/if}
             </p>
             {#if cur}<p class="device"><span class="chip dev {nowDevice.kind}">{nowDevice.kind}</span>{nowDevice.name}{cur.engine ? ` · ${cur.engine}` : ''}</p>{/if}
           </div>
@@ -356,17 +364,28 @@
   .srcs { margin: 16px auto 0; width: min(440px, 100%); text-align: left; }
   @media (max-width: 1099px) {
     .run { height: auto; grid-template-rows: auto auto auto; }
-    .grid { grid-template-columns: minmax(0, 1fr); }
+    .grid { grid-template-columns: minmax(0, 1fr); min-height: auto; }
+    .left, .side { min-height: auto; }
     .side { overflow: visible; }
   }
   @media (max-width: 600px) {
-    .run, .grid, .left, .side { gap: 10px; }
+    .run { display: flex; flex-direction: column; height: auto; min-height: 0; }
+    .grid { display: flex; flex-direction: column; min-height: auto; }
+    .run, .left, .side { gap: 10px; }
+    .left, .side { flex: none; width: 100%; min-height: auto; overflow: visible; }
     .card { padding: 12px; }
     .now { grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
     .now h2 { font-size: var(--fs-lg); }
     .kv { gap: 5px; }
     .kv div { padding: 7px; min-width: 0; }
     .kv b { font-size: var(--fs-md); }
-    .strip { max-width: 100%; }
+    .strip { max-width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(132px, 68%); overflow-x: auto; scroll-snap-type: x proximity; padding: 0 18px 6px 0; background: linear-gradient(90deg, transparent calc(100% - 18px), var(--c-bg)); }
+    .sc { max-width: none; width: 100%; scroll-snap-align: start; }
+    .sc .th { height: 72px; }
+  }
+  @media (pointer: coarse) and (min-width: 1100px) {
+    .run { height: auto; min-height: 100%; grid-template-rows: auto auto auto; }
+    .grid, .left, .side { min-height: auto; }
+    .side { overflow: visible; }
   }
 </style>

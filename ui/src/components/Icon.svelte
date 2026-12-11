@@ -1,7 +1,7 @@
 <script lang="ts" module>
   // Icons from Lucide (the `lucide` package, ISC): only the drawing data, imported by name so the build keeps just
   // these, rendered by this one component. The views use the short names below.
-  import { ArrowRight, ArrowUpDown, BookOpen, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Circle, CircleAlert, CircleCheck, CircleDashed, CircleQuestionMark, Clapperboard, Clock, Cloud, Columns2, Copy, Cpu, Dot, Ellipsis, ExternalLink, Eye, FileVideo, Film, Folder, FolderPlus, Gauge, Keyboard, LoaderCircle, Moon, Music, Pause, Play, Plus, Redo2, RotateCw, Send, SlidersHorizontal, Sparkles, Square, StickyNote, Sun, TriangleAlert, Undo2, Upload, X, type IconNode } from 'lucide';
+  import { ArrowRight, ArrowUpDown, BookOpen, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Circle, CircleAlert, CircleCheck, CircleDashed, CircleQuestionMark, Clapperboard, Clock, Cloud, Columns2, Copy, Cpu, Dot, Ellipsis, ExternalLink, Eye, FileVideo, Film, Folder, FolderPlus, Gauge, Keyboard, LoaderCircle, Minus, Moon, Music, Pause, Play, Plus, Redo2, RotateCw, Send, SlidersHorizontal, Sparkles, Square, StickyNote, Sun, TriangleAlert, Undo2, Upload, X, type IconNode } from 'lucide';
 
   export const ICONS: Record<string, IconNode> = {
     play: Play,
@@ -52,6 +52,7 @@
     sample: Clapperboard,
     alert: CircleAlert,
     dots: Ellipsis,
+    minus: Minus,
   };
 </script>
 

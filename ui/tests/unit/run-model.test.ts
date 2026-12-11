@@ -249,9 +249,23 @@ describe('withStatus', () => {
     const v = withStatus(r, { ingest: { status: 'done', secs: 1 }, render: { status: 'failed' }, qa: { status: 'failed' } });
     expect(v.order).toEqual(['ingest', 'render', 'qa']);
     expect(v.stages.ingest.status).toBe('done');
+    expect(v.stages.ingest.cache).toBe('hit');
     expect(v.stages.render.status).toBe('running');
     expect(v.stages.qa.status).toBe('failed');
+    expect(v.doneCount).toBe(1);
     expect(withStatus(r, null)).toBe(r);
+  });
+
+  it('merges the full status DAG into a one-stage re-run graph', async () => {
+    const { reduceAll, withStatus, withSchedStatus } = await import('../../src/lib/runModel');
+    const rerun = reduceAll([
+      { schema: 'rushes.event/1', type: 'run_start', seq: 0, t: 1, run: 'x', take: 't', profile: 'p', stages: ['render'], mode: 'dag', deps: { render: [] } },
+    ] as never);
+    const full = withStatus(rerun, { ingest: { status: 'done' }, cut: { status: 'done' }, render: { status: 'done' } });
+    const view = withSchedStatus(full, null, { ingest: [], cut: ['ingest'], render: ['cut'] }, 'dag');
+    expect(view.order).toEqual(['ingest', 'cut', 'render']);
+    expect(view.deps).toEqual({ ingest: [], cut: ['ingest'], render: ['cut'] });
+    expect(view.doneCount).toBe(2);
   });
 });
 

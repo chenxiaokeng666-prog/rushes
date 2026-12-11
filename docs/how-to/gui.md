@@ -34,6 +34,16 @@ Press **New project** (or `N`):
 In a source checkout, **Try the example** adds the bundled CC0 sample take. The theme switch in the header toggles
 between dark and light.
 
+At the top of a run, the pipeline is a graph built from the stages' real dependencies. Parallel stages share a
+branch, joining again before their dependant; every node says queued, running (with percent, speed and ETA), done,
+cached, skipped or failed. Select a node for its device, time and re-run action. On a phone the same graph runs
+vertically, so it never disappears off the right edge. A one-stage re-run still summarizes the whole pipeline (for
+example, *26 stages: 25 cached, 1 re-run*) instead of pretending the pipeline contains one stage.
+
+**Hands-off** is the default and runs straight through. **Guided** stops wherever the profile's `review.signoff` says;
+**Hands-on** stops for the cut, look and package. The sentence under the control resolves that choice for the current
+profile; **What's this?** opens the full sign-off guide.
+
 ## Open it from another computer on your network
 
 Rushes listens on 127.0.0.1 only, unless you pass this machine's private LAN address:
@@ -49,6 +59,16 @@ It prints a QR code and this warning:
 
 `0.0.0.0`, host names and public addresses are refused. Large camera files are streamed with HTTP range requests, so
 the browser on the other machine can scrub without copying the take.
+
+## Use it on a phone or tablet
+
+Open the same private LAN or tailnet URL. The header stays at the top, the run cards form one non-overlapping column,
+and the timeline accepts finger scrubbing, horizontal swipes and a two-finger pinch. **Agent** and **Decisions** open
+as bottom sheets, leaving the preview usable. Buttons and editing grips are at least 44 px.
+
+Use the browser's **Add to Home Screen** action for a standalone window. Rushes supplies a web app manifest and safe
+area spacing for notches and home indicators. It does not install a service worker or cache footage for offline use:
+the browser always reads current private data from `rushes serve`.
 
 ## Arrange the picture by hand
 

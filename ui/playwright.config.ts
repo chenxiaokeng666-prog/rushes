@@ -1,4 +1,4 @@
-import { defineConfig } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test';
 
 // Smoke tests against the mock server (ui/mock/server.mjs) serving the built UI. A second mock without the
 // feedback/draft/open capabilities checks the "coming soon" paths. RUSHES_E2E_URL points the suite at a real
@@ -19,7 +19,10 @@ export default defineConfig({
   projects: real
     ? [{ name: 'real', testMatch: /real\.spec\.ts/, use: { baseURL: real } }]
     : [
-        { name: 'mock', testIgnore: /(soon|real|empty)\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
+        { name: 'mock', testIgnore: /(soon|real|empty|mobile)\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
+        { name: 'iPhone 15 Pro', testMatch: /mobile\.spec\.ts/, use: { ...devices['iPhone 15 Pro'], baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
+        { name: 'Pixel 8', testMatch: /mobile\.spec\.ts/, use: { ...devices['Pixel 8'], baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
+        { name: 'iPad Pro 11', testMatch: /mobile\.spec\.ts/, use: { ...devices['iPad Pro 11'], baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
         { name: 'soon', testMatch: /soon\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P + 1}/?t=e2e` } },
         { name: 'empty', testMatch: /empty\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P + 2}/?t=e2e` } },
       ],
