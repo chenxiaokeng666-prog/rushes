@@ -57,6 +57,7 @@ SCORE_WIDTH = 480
 Z = 10  # above the picture, below graphics
 WARN_SHARE = 0.5  # fewer drawn pieces than this share: a warning in camoverlay.json, a notice in qa
 OVERLAY_ALPHA_MAX_FLICKER = 0.002
+OVERLAY_FOREGROUND_MIN_COVERAGE = 0.99
 
 
 def _cutout(profile: object) -> bool:
@@ -225,7 +226,7 @@ def camoverlay_gates(doc: dict) -> tuple[dict[str, bool], dict]:
             ox, oy, w, h = (int(v) for v in o["overlay_px"])
             rows.append({"id": o["id"], "t": float(o["out0"]), "rect": [bx + ox, by + oy, w, h]})
             if move := o.get("move_px"):
-                valid = move.get("ease") == "cubic-in-out" and int(move.get("frames") or 0) > 0
+                valid = move.get("ease") == "cubic-in-out" and int(move.get("frames") or 0) >= 2
                 valid = valid and len(move.get("from") or []) == 2 and len(move.get("to") or []) == 2
                 if not valid:
                     invalid_moves.append(str(o["id"]))
@@ -252,9 +253,18 @@ def camoverlay_gates(doc: dict) -> tuple[dict[str, bool], dict]:
             "invalid_moves": invalid_moves,
         }
     if doc.get("alpha_stability") is not None:
-        flicker = float(doc["alpha_stability"].get("max_flicker") or 0.0)
-        gates["overlay_alpha_stable"] = flicker <= OVERLAY_ALPHA_MAX_FLICKER
-        info["overlay_alpha"] = {"max_flicker": flicker, "limit": OVERLAY_ALPHA_MAX_FLICKER}
+        alpha = doc["alpha_stability"]
+        flicker = float(alpha.get("max_flicker") or 0.0)
+        coverage = alpha.get("min_foreground_coverage")
+        covered = coverage is None or float(coverage) >= OVERLAY_FOREGROUND_MIN_COVERAGE
+        gates["overlay_alpha_stable"] = flicker <= OVERLAY_ALPHA_MAX_FLICKER and covered
+        info["overlay_alpha"] = {
+            "max_flicker": flicker,
+            "limit": OVERLAY_ALPHA_MAX_FLICKER,
+            "min_foreground_coverage": coverage,
+            "coverage_min": OVERLAY_FOREGROUND_MIN_COVERAGE,
+            "max_foreground_dropout": alpha.get("max_foreground_dropout"),
+        }
     return gates, info
 
 
@@ -578,6 +588,8 @@ def camoverlay(ctx: Ctx) -> None:
     starts, ends = {f0 for f0, _ in faces}, {f1 for _, f1 in faces}
     ovs = []
     alpha_flicker: list[float] = []
+    alpha_coverage: list[float] = []
+    alpha_dropout: list[float] = []
     cards_end: dict[int, dict] = {}  # output frame -> the card that ends there (the morph in starts from it)
     cards_start: dict[int, dict] = {}  # ... that starts there (the morph out ends in it)
     n = 0
@@ -612,6 +624,10 @@ def camoverlay(ctx: Ctx) -> None:
                     matte_rec = (matte or {}).get("pieces", {}).get(Path(alpha).stem, {})
                     if matte_rec.get("foreground_flicker") is not None:
                         alpha_flicker.append(float(matte_rec["foreground_flicker"]))
+                    if matte_rec.get("foreground_coverage") is not None:
+                        alpha_coverage.append(float(matte_rec["foreground_coverage"]))
+                    if matte_rec.get("foreground_dropout") is not None:
+                        alpha_dropout.append(float(matte_rec["foreground_dropout"]))
                 sources.append(src)
             enter = (sp["enter"] if a == F0 else True) and not (morph and a in ends)
             exit_ = (sp["exit"] if z == F1 else True) and not (morph and z in starts)
@@ -621,7 +637,7 @@ def camoverlay(ctx: Ctx) -> None:
                 run["move"] = {
                     "from": [geo[s][move["from"]][0] - bx, geo[s][move["from"]][1] - by],
                     "to": [x - bx, y - by],
-                    "frames": max(1, round(float(move["duration_s"]) * fps)),
+                    "frames": max(2, round(float(move["duration_s"]) * fps)),
                     "ease": move["ease"],
                 }
             oid = f"cam-{n:04d}"
@@ -689,6 +705,10 @@ def camoverlay(ctx: Ctx) -> None:
     doc["geometry_changes"] = [d["transition"] for d in decisions if d.get("transition")]
     if alpha_flicker:
         doc["alpha_stability"] = {"max_flicker": max(alpha_flicker), "pieces": len(alpha_flicker)}
+        if alpha_coverage:
+            doc["alpha_stability"]["min_foreground_coverage"] = min(alpha_coverage)
+        if alpha_dropout:
+            doc["alpha_stability"]["max_foreground_dropout"] = max(alpha_dropout)
     if beats:
         doc["face_beats"] = [[f0, f1] for f0, f1 in faces]
         doc["morphs"] = morphs

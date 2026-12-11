@@ -445,7 +445,12 @@ def test_static_foreground_region_is_clamped_without_alpha_flicker(tmp_path):
     stats = _stabilize_foreground(src, dst, mask, (160, 90), FPS, [True] * 10, [True] * 10)
     arm = [float(a[59, 135]) for a in read_alpha(dst)]
     assert stats["frames"] == 10 and stats["foreground_flicker"] == 0.0
+    assert stats["foreground_coverage"] == 1.0 and stats["foreground_dropout"] == 0.0
     assert min(arm) > 0.5 and max(arm) - min(arm) < 1e-6
+
+    empty = _stabilize_foreground(src, tmp_path / "empty.mkv", np.zeros_like(mask), (160, 90), FPS, [True] * 10, [True] * 10)
+    assert empty["foreground_pixels"] == 0
+    assert empty["foreground_coverage"] == 0.0 and empty["foreground_dropout"] == 1.0
 
 
 def _sample_clip(tmp_path: Path) -> Path:

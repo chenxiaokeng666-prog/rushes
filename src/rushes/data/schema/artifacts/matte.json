@@ -237,6 +237,18 @@
           "minimum": 0,
           "description": "Full-resolution pixels clamped by the static foreground mask."
         },
+        "foreground_coverage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Minimum per-frame share of static foreground pixels covered by the alpha actually written."
+        },
+        "foreground_dropout": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Worst per-frame share of static foreground pixels missing from the alpha actually written."
+        },
         "skipped": {
           "type": "string",
           "description": "Why this planned range has no alpha (outside the rush's coverage, or no face in the face track)."
