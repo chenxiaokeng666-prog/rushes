@@ -460,8 +460,8 @@ def prep(rgb: np.ndarray, size: tuple[int, int] | None) -> np.ndarray:
 class MatteLowReq:
     """The remote half of a matte (protocol 3): ``proxy`` is an FFV1 RGB file of the frames the model is given (made by
     the client with `prep`, lossless), in order; the worker infers each and returns the low-resolution alpha
-    (``width`` x ``height``, quantised to 16 bits). ``batch`` is the effective inference width the client fingerprinted
-    from worker settings and this geometry (0 is the backward-compatible worker default). The client lifts the result
+    (``width`` x ``height``, quantised to 16 bits). ``batch`` is the inference width the client asks for (0 is the
+    worker default); the worker may run narrower calls to fit free device memory. It is not part of the cache key. The client lifts the result
     onto its own full-resolution frames."""
 
     proxy: Path
@@ -1377,7 +1377,8 @@ def _run_matte_low_many(
 
             def inferred(xs: list[object]) -> Iterator[object]:
                 nonlocal width, slow_since, warm
-                widths.add(width)
+                batched = model.batch is not None and len(xs) > 1
+                widths.add(len(xs) if batched else 1)  # the call shapes the model actually ran (tail batches too)
                 _cancelled(ctx)
                 s = time.perf_counter()
                 gate = ctx.infer_lock if ctx.infer_lock is not None else nullcontext()
