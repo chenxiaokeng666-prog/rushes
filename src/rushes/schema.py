@@ -1406,7 +1406,7 @@ TOP: dict[str, tuple] = {
     "brand": (S, "Path to a brand.toml (fonts, colours, logo, links), relative to this profile file.", {}),
     "platforms": (
         L,
-        "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo).",
+        "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo, linkedin).",
         {"items": {"type": S}},
     ),
     "changelog": (L, "One line per edit, newest last, so the format's evolution stays readable.", {"items": {"type": S}}),
