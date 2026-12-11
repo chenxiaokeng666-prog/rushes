@@ -188,6 +188,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     from .pipeline import STAGE_NAMES, Ctx, load_schedule, load_state  # noqa: PLC0415
 
     take = Path(args.take).resolve()
+    if not take.is_dir():
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
     prof = _load(args)
     outdir = _outdir(take, prof.name, args.out)
     st = load_state(Ctx(take=take, outdir=outdir, profile=prof))
