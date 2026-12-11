@@ -37,7 +37,7 @@
   },
   "platforms": {
    "type": "array",
-   "description": "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo).",
+   "description": "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo, linkedin).",
    "items": {
     "type": "string"
    }
