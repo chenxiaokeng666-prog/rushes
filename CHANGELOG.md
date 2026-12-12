@@ -4,7 +4,6 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
-- Fixed: `rushes profile explain --keys` now reports unknown keys or sections as usage errors and suggests a close match or points to the profile reference.
 - Fixed: `rushes status` on a take folder that does not exist printed an empty table and exited 0; it now fails like `run` with `take folder not found: ...` and exit code 2 (the `--json` error envelope carries the same usage error).
 - Community docs: the bug report form asks for the version, `rushes doctor` output, OS/GPU and logs, and questions go to Discussions; SECURITY.md describes private vulnerability reporting and the supported versions; CONTRIBUTING has a tested dev setup and the Conventional Commits rule; a new explanation page compares Rushes with Descript, CapCut, OpusClip and auto-editor; the component pages are regenerated from the registry.
 - Fixed: rendering, B-roll, layout and the audio chain failed with "Option not found" on FFmpeg 8 and newer (current Homebrew and Windows builds), which removed `-filter_complex_script`. Rushes now passes filter graphs with `-/filter_complex` on FFmpeg 7 and newer and keeps the old option for FFmpeg 6.
